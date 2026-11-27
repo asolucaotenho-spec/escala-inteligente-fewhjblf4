@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Outlet, useLocation } from 'react-router-dom'
 import pb from '@/lib/pocketbase/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -9,7 +9,6 @@ import {
   Users,
   Boxes,
   CalendarRange,
-  Sparkles,
   Grid3x3,
   FileText,
   Settings,
@@ -19,6 +18,8 @@ import {
   Loader2,
   ArrowLeftRight,
 } from 'lucide-react'
+
+const APP_NAME = 'Escala Inteligente Antônio'
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, group: 'Operação' },
@@ -31,8 +32,19 @@ const NAV = [
   { to: '/config', label: 'Configurações', icon: Settings, group: 'Análise' },
 ]
 
+function Logo({ size = 40 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 64 64" aria-hidden="true">
+      <rect width="64" height="64" rx="14" fill="#0f172a" />
+      <rect x="14" y="38" width="9" height="12" rx="2" fill="#2dd4a0" />
+      <rect x="27" y="29" width="9" height="21" rx="2" fill="#60a5fa" />
+      <rect x="40" y="19" width="9" height="31" rx="2" fill="#fbbf24" />
+    </svg>
+  )
+}
+
 function Login() {
-  const [email, setEmail] = useState('admin@beluga.com')
+  const [email, setEmail] = useState('admin@escala.app')
   const [pass, setPass] = useState('escala123')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -54,12 +66,10 @@ function Login() {
     <div className="min-h-screen grid place-items-center bg-slate-50 p-4">
       <form onSubmit={submit} className="w-full max-w-sm rounded-2xl border bg-white p-7 shadow-sm">
         <div className="mb-5 flex items-center gap-3">
-          <div className="grid h-11 w-11 place-items-center rounded-xl bg-slate-900 text-lg font-bold text-white">
-            EI
-          </div>
-          <div>
-            <h1 className="text-lg font-semibold leading-tight">Escala Inteligente</h1>
-            <p className="text-xs text-slate-500">Loja JVargas · Beluga Piscinas</p>
+          <Logo size={44} />
+          <div className="min-w-0">
+            <h1 className="text-[17px] font-semibold leading-tight tracking-tight">{APP_NAME}</h1>
+            <p className="text-xs text-slate-500">Gestão e otimização de escalas</p>
           </div>
         </div>
         <div className="space-y-3">
@@ -89,7 +99,7 @@ function Login() {
           </Button>
         </div>
         <p className="mt-4 text-[11px] leading-relaxed text-slate-500">
-          Acessos: <b>admin@beluga.com</b> (administrador) ou <b>gestor@beluga.com</b> (gerente),
+          Acesso: <b>admin@escala.app</b> (administrador) ou <b>gestor@escala.app</b> (gerente),
           senha <b>escala123</b>.
         </p>
       </form>
@@ -129,19 +139,15 @@ export default function Layout() {
           open ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="flex h-16 items-center gap-3 border-b px-4">
-          <div className="grid h-9 w-9 place-items-center rounded-lg bg-slate-900 text-sm font-bold text-white">
-            EI
+        <div className="flex h-[68px] items-center gap-2.5 border-b px-4">
+          <Logo size={34} />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] font-semibold leading-tight">
+              Escala Inteligente
+            </div>
+            <div className="truncate text-[11px] leading-tight text-slate-500">Antônio</div>
           </div>
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold">Escala Inteligente</div>
-            <div className="truncate text-[11px] text-slate-500">Loja JVargas</div>
-          </div>
-          <button
-            className="ml-auto lg:hidden"
-            onClick={() => setOpen(false)}
-            aria-label="Fechar menu"
-          >
+          <button className="lg:hidden" onClick={() => setOpen(false)} aria-label="Fechar menu">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -193,13 +199,13 @@ export default function Layout() {
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b bg-white/90 px-4 backdrop-blur">
+        <header className="sticky top-0 z-20 flex h-[68px] items-center gap-3 border-b bg-white/90 px-4 backdrop-blur">
           <button className="lg:hidden" onClick={() => setOpen(true)} aria-label="Abrir menu">
             <Menu className="h-5 w-5" />
           </button>
           <div className="min-w-0">
             <h1 className="truncate text-base font-semibold">
-              {NAV.find((n) => n.to === loc.pathname)?.label || 'Escala Inteligente'}
+              {NAV.find((n) => n.to === loc.pathname)?.label || APP_NAME}
             </h1>
             <p className="truncate text-[11px] text-slate-500">
               69 posições · 7 setores · horário 08h–22h · todos os dias
