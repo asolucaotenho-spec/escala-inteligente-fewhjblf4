@@ -1,8 +1,5 @@
-// Motor de escalas "escala real": cada funcionário mantém o turno atual; o que se
-// distribui são as FOLGAS em rodízio uniforme, preservando a cobertura e alternando
-// sábados/domingos. Depois repara lacunas deslocando o início do turno (±2h).
-// A contratação mínima é calculada por horas descobertas ÷ horas semanais de uma
-// pessoa — base defensável e comparável ao motor de referência.
+// Motor de escalas "escala real": turnos atuais preservados, folgas em rodízio
+// uniforme, reparo por deslocamento de turno e contratação mínima por horas.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -30,6 +27,7 @@ routerAdd(
       const n = Number(body[k])
       return isFinite(n) && n > 0 ? n : def
     }
+
     const workDays = Math.min(7, Math.max(1, Math.round(num('work_days', 5))))
     const maxWeekMin = num('max_week_min', workDays === 6 ? 2640 : 2400)
 
@@ -96,7 +94,6 @@ routerAdd(
         sec: sIdx[r.get('sector')] === undefined ? 0 : sIdx[r.get('sector')],
         en,
         ex,
-        b0,
         bk,
         fixedOff: dm[fo] === undefined ? -1 : dm[fo],
         sat: r.get('sabado_ok') !== false,
@@ -132,7 +129,7 @@ routerAdd(
       members.push(l)
     }
 
-    // ---------- folgas em rodízio uniforme ----------
+    // folgas em rodízio uniforme
     const nOff = 7 - workDays
     for (let s = 0; s < S; s++) {
       const l = members[s]
@@ -171,7 +168,7 @@ routerAdd(
       }
     }
 
-    // ---------- reparo: desloca o turno para fechar lacuna ----------
+    // reparo por deslocamento de turno
     const nowCov = (s, d) => {
       const o = new Array(T).fill(0)
       for (let i = 0; i < E; i++) {
@@ -234,7 +231,7 @@ routerAdd(
       }
     }
 
-    // ---------- avaliação ----------
+    // avaliação
     const coverage = []
     const rawDef = []
     let tNeed = 0
@@ -308,44 +305,45 @@ routerAdd(
       }
     }
 
-    // ---------- contratação mínima por horas descobertas ----------
-    const pctCov = tNeed ? Math.round((10000 * tCov) / tNeed) / 100 : 100
-    const unh = Math.round(((tNeed - tCov) * sm * 100) / 60) / 100
-    const deficitBySector = {}
+    // horas descobertas por bloco e por setor (antes de qualquer conclusão)
+    for (let k = 0; k < blocks.length; k++) {
+      blocks[k].missing_hours = Math.round((blocks[k].minutes / 60) * blocks[k].missing * 100) / 100
+    }
+    const defBySec = {}
     for (let k = 0; k < blocks.length; k++) {
       const b = blocks[k]
-      deficitBySector[b.sector] = (deficitBySector[b.sector] || 0) + b.missing_hours
+      defBySec[b.sector] = (defBySec[b.sector] || 0) + b.missing_hours
     }
+
+    // contratação mínima: horas descobertas / horas semanais de uma pessoa
     const hiring = []
     let hTot = 0
-    const sk = Object.keys(deficitBySector)
+    const sk = Object.keys(defBySec)
     for (let k = 0; k < sk.length; k++) {
-      const sectorHours = deficitBySector[sk[k]]
-      // horas semanais úteis de uma pessoa = dias trabalhados x jornada diária média do setor
-      const mem = []
-      for (let i = 0; i < E; i++) if (sName[st[i].sec] === sk[k]) mem.push(i)
-      let avgDaily = 480
-      if (mem.length) {
-        let sum = 0
-        for (let m = 0; m < mem.length; m++) sum += st[mem[m]].dailyMin
-        avgDaily = sum / mem.length
-      }
+      const sector = sk[k]
+      let sumDaily = 0
+      let n = 0
+      for (let i = 0; i < E; i++)
+        if (sName[st[i].sec] === sector) {
+          sumDaily += st[i].dailyMin
+          n++
+        }
+      const avgDaily = n ? sumDaily / n : 480
       const perPersonH = (workDays * avgDaily) / 60
-      const neededH = Math.ceil(sectorHours / perPersonH)
-      const peakGap = Math.max.apply(
+      const secHours = defBySec[sector]
+      const needed = Math.max(1, Math.ceil(secHours / perPersonH))
+      const peak = Math.max.apply(
         null,
-        blocks.filter((b) => b.sector === sk[k]).map((b) => b.missing),
+        blocks.filter((b) => b.sector === sector).map((b) => b.missing),
       )
-      if (neededH > 0) {
-        hiring.push({
-          sector: sk[k],
-          missing_hours: Math.round(sectorHours * 10) / 10,
-          peak_gap: peakGap,
-          needed: neededH,
-          per_person_h: Math.round(perPersonH * 10) / 10,
-        })
-        hTot += neededH
-      }
+      hiring.push({
+        sector,
+        missing_hours: Math.round(secHours * 10) / 10,
+        per_person_h: Math.round(perPersonH * 10) / 10,
+        peak_gap: peak,
+        needed,
+      })
+      hTot += needed
     }
     hiring.sort((a, b) => b.missing_hours - a.missing_hours)
 
@@ -364,18 +362,20 @@ routerAdd(
         b.cause =
           'Com ' +
           workDays +
-          ' dias por semana o setor tem ' +
+          ' dias o setor tem ' +
           Math.round(((b.staff_in_sector * workDays) / 7) * 10) / 10 +
           ' presentes por dia e precisa de ' +
           b.need +
-          ' neste horário. O setor acumula ' +
+          ' aqui. O setor acumula ' +
           h.missing_hours +
-          ' h descobertas: ' +
+          ' h descobertas → ' +
           h.needed +
           ' contratação(ões).'
       else b.cause = 'Folgas e descanso de 11 h impedem reunir o efetivo neste horário.'
-      b.missing_hours = Math.round((b.minutes / 60) * b.missing * 100) / 100
     }
+
+    const pctCov = tNeed ? Math.round((10000 * tCov) / tNeed) / 100 : 100
+    const unh = Math.round(((tNeed - tCov) * sm * 100) / 60) / 100
 
     let tw = 0
     const out = []
@@ -400,9 +400,8 @@ routerAdd(
       out.push({ id: emp.id, nome: emp.nome, funcao: emp.fn, sector: sName[emp.sec], days })
     }
 
-    const crit = hiring.map((h) => ({ sector: h.sector, missing_hours: h.missing_hours }))
-
     const el = Date.now() - t0
+    const crit = hiring.map((h) => ({ sector: h.sector, missing_hours: h.missing_hours }))
     return e.json(200, {
       ok: true,
       engine: 'rodízio de folgas + reparo de turno',
