@@ -22,7 +22,7 @@ export default function Index() {
       const capacity = head.reduce((a, e) => a + (e.jornada_semanal_h || 0), 0)
       const w: any = s.demand || {}
       const prof: number[] = (w['0'] !== undefined ? w['0'] : w[0]) || []
-      // o perfil é de UM dia; a semana tem 7 dias
+      // o perfil gravado é de UM dia; a semana tem 7 dias
       const demandDay = prof.reduce((a, b) => a + (b || 0), 0) * 0.5
       const demand = demandDay * 7
       const peak = prof.length ? Math.max(...prof) : 0
@@ -57,7 +57,8 @@ export default function Index() {
   }
 
   const { rows, capacity, demand, total } = stats
-  const ratio = demand ? capacity / demand : 0
+  const surplus = capacity - demand
+  const worst = [...rows].sort((a, b) => a.gap - b.gap)[0]
 
   return (
     <div className="space-y-5">
@@ -82,9 +83,9 @@ export default function Index() {
         />
         <Kpi
           label="Saldo de horas"
-          value={`${capacity - demand >= 0 ? '+' : ''}${nf(capacity - demand, 0)} h`}
-          foot="capacidade menos demanda"
-          tone={capacity >= demand ? 'green' : 'red'}
+          value={`${surplus >= 0 ? '+' : ''}${nf(surplus, 0)} h`}
+          foot={surplus >= 0 ? 'capacidade acima da demanda' : 'capacidade abaixo da demanda'}
+          tone={surplus >= 0 ? 'green' : 'red'}
         />
       </div>
 
@@ -92,7 +93,8 @@ export default function Index() {
         <CardHeader className="pb-3">
           <CardTitle className="text-base">Saldo por setor</CardTitle>
           <p className="text-xs text-slate-500">
-            Capacidade contratada contra a demanda medida dos turnos atuais, na semana inteira.
+            Capacidade contratada contra a demanda medida dos turnos atuais, na semana inteira (7
+            dias).
           </p>
         </CardHeader>
         <CardContent className="overflow-x-auto p-0">
@@ -129,7 +131,12 @@ export default function Index() {
                 <td className="px-3 py-2 text-right tabular-nums">{nf(capacity, 0)} h</td>
                 <td className="px-3 py-2 text-right tabular-nums">{nf(demand, 0)} h</td>
                 <td className="px-3 py-2"></td>
-                <td className="px-3 py-2 text-right tabular-nums">{nf(capacity - demand, 0)} h</td>
+                <td
+                  className={`px-3 py-2 text-right tabular-nums ${surplus < 0 ? 'text-red-600' : 'text-emerald-700'}`}
+                >
+                  {surplus >= 0 ? '+' : ''}
+                  {nf(surplus, 0)} h
+                </td>
               </tr>
             </tbody>
           </table>
@@ -144,13 +151,19 @@ export default function Index() {
           <CardContent className="space-y-3 text-sm leading-relaxed">
             <p>
               A equipe entrega <b>{nf(capacity, 0)} h</b> por semana e a operação pede{' '}
-              <b>{nf(demand, 0)} h</b>. A capacidade é <b>{nf(ratio, 2)}×</b> a demanda.
+              <b>{nf(demand, 0)} h</b>. Saldo:{' '}
+              <b className={surplus < 0 ? 'text-red-600' : 'text-emerald-700'}>
+                {surplus >= 0 ? '+' : ''}
+                {nf(surplus, 0)} h
+              </b>
+              .
             </p>
             <p className="text-slate-600">
-              Esse excedente não é folga confortável: a demanda é um <i>piso por horário</i> (o pico
-              de cada faixa), e as pessoas se concentram nos mesmos turnos. É por isso que a
-              cobertura do horário de pico falha mesmo com horas sobrando na semana — e é isso que o
-              motor mede.
+              O quadro já está no limite. O setor mais apertado é <b>{worst?.nome}</b> (
+              {worst?.gap >= 0 ? '+' : ''}
+              {nf(worst?.gap, 0)} h). A 5x2 ainda corta ~9% da capacidade ao passar de 44 h para 40
+              h semanais — rode o simulador para ver quantas contratações fecham a conta em cada
+              jornada.
             </p>
             <Button asChild size="sm">
               <Link to="/simulador">
