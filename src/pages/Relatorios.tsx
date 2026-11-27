@@ -16,10 +16,16 @@ import {
 import { Download, Loader2, FileText } from 'lucide-react'
 import { toast } from 'sonner'
 
+// perfil de UM dia gravado no setor (o mesmo vale para os 7 dias)
+const dayProfile = (s: Sector): number[] => {
+  const w: any = s.demand || {}
+  const p = w['0'] !== undefined ? w['0'] : w[0]
+  return (p as number[]) || []
+}
+
 export default function Relatorios() {
   const [emps, setEmps] = useState<Employee[]>([])
   const [sectors, setSectors] = useState<Sector[]>([])
-  const [capacity, setCapacity] = useState(0)
   const [res, setRes] = useState<EngineResult | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -27,9 +33,17 @@ export default function Relatorios() {
     loadAll().then((d) => {
       setEmps(d.employees)
       setSectors(d.sectors)
-      setCapacity(d.employees.reduce((a, e) => a + (e.jornada_semanal_h || 0), 0))
     })
   }, [])
+
+  const capacity = emps.reduce((a, e) => a + (e.jornada_semanal_h || 0), 0)
+  // demanda SEMANAL = soma do dia × 7 dias
+  const demandDay = sectors.reduce(
+    (a, s) => a + dayProfile(s).reduce((x, y) => x + (y || 0), 0) * 0.5,
+    0,
+  )
+  const demandWeek = demandDay * 7
+  const surplus = capacity - demandWeek
 
   const generate = async () => {
     setBusy(true)
@@ -51,7 +65,7 @@ export default function Relatorios() {
 
   const csv = (name: string, rows: (string | number)[][]) => {
     const text = rows.map((r) => r.join(';')).join('\n')
-    const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
+    const blob = new Blob(['\uFEFF' + text], { type: 'text/csv;charset=utf-8' })
     const a = document.createElement('a')
     a.href = URL.createObjectURL(blob)
     a.download = name
@@ -60,7 +74,7 @@ export default function Relatorios() {
 
   const exportEscala = () => {
     if (!res) return toast.error('Gere a escala primeiro.')
-    const rows: (string | number)[][] = [['Funcionario', 'Setor', ...DAYS]]
+    const rows: (string | number)[][] = [['Funcionário', 'Setor', ...DAYS]]
     res.employees.forEach((e) => {
       rows.push([
         e.nome,
@@ -77,7 +91,17 @@ export default function Relatorios() {
   const exportDeficits = () => {
     if (!res) return toast.error('Gere a escala primeiro.')
     const rows: (string | number)[][] = [
-      ['Setor', 'Dia', 'Inicio', 'Fim', 'Necessario', 'Escalado', 'Falta', 'Horas', 'Restricao'],
+      [
+        'Setor',
+        'Dia',
+        'Início',
+        'Fim',
+        'Necessário',
+        'Escalado',
+        'Falta',
+        'Horas descobertas',
+        'Restrição',
+      ],
     ]
     res.deficits.forEach((b) => {
       rows.push([
@@ -95,28 +119,39 @@ export default function Relatorios() {
     csv('diagnostico-deficits.csv', rows)
   }
 
-  const sexo = () => {
+  const exportGerencial = () => {
     const rows: (string | number)[][] = [
-      ['Setor', 'Funcionarios', 'Capacidade (h)', 'Demanda (h)', 'Saldo (h)', 'Pico'],
+      [
+        'Setor',
+        'Funcionários',
+        'Capacidade semanal (h)',
+        'Demanda semanal (h)',
+        'Saldo (h)',
+        'Pico simultâneo',
+      ],
     ]
     sectors.forEach((s) => {
       const head = emps.filter((e) => e.sector === s.id)
       const cap = head.reduce((a, e) => a + (e.jornada_semanal_h || 0), 0)
-      const w: any = s.demand || {}
-      const prof = (w['0'] !== undefined ? w['0'] : w[0]) || []
-      const dem = prof.reduce((a: number, b: number) => a + (b || 0), 0) * 0.5
+      const prof = dayProfile(s)
+      const demWeek = prof.reduce((x, y) => x + (y || 0), 0) * 0.5 * 7
       const peak = prof.length ? Math.max(...prof) : 0
-      rows.push([s.nome, head.length, nf(cap, 0), nf(dem, 0), nf(cap - dem, 0), peak])
+      rows.push([s.nome, head.length, nf(cap, 1), nf(demWeek, 1), nf(cap - demWeek, 1), peak])
     })
-    rows.push(['TOTAL', emps.length, nf(capacity, 0), '', '', ''])
+    rows.push([])
+    rows.push(['TOTAL', emps.length, nf(capacity, 1), nf(demandWeek, 1), nf(surplus, 1), ''])
+    if (res) {
+      rows.push([])
+      rows.push(['Cenário 5x2 40h', '', '', '', '', ''])
+      rows.push(['Cobertura', `${res.coverage_pct}%`])
+      rows.push(['Horas descobertas', nf(res.uncovered_h, 1)])
+      rows.push(['Contratações necessárias', res.hiring_total])
+      res.hiring.forEach((h) =>
+        rows.push([`  ${h.sector}`, `+${h.needed}`, `${h.missing_hours} h descobertas`]),
+      )
+    }
     csv('relatorio-gerencial.csv', rows)
   }
-
-  const demandTotal = sectors.reduce((a, s) => {
-    const w: any = s.demand || {}
-    const prof = (w['0'] !== undefined ? w['0'] : w[0]) || []
-    return a + prof.reduce((x: number, y: number) => x + (y || 0), 0) * 0.5
-  }, 0)
 
   return (
     <div className="space-y-4">
@@ -126,12 +161,13 @@ export default function Relatorios() {
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-xs text-slate-500">
-            Todas as exportações saem do banco real: {emps.length} funcionários, {sectors.length}{' '}
-            setores, {nf(capacity, 0)} h contratadas e {nf(demandTotal, 0)} h de demanda por semana.
+            Tudo sai do banco real: {emps.length} funcionários, {sectors.length} setores,{' '}
+            {nf(capacity, 0)} h contratadas e {nf(demandWeek, 0)} h de demanda por semana. Os
+            arquivos são CSV e abrem direto no Excel.
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" onClick={sexo}>
-              <Download className="mr-1.5 h-4 w-4" /> Relatório gerencial (CSV)
+            <Button size="sm" variant="outline" onClick={exportGerencial}>
+              <Download className="mr-1.5 h-4 w-4" /> Relatório gerencial
             </Button>
             <Button size="sm" onClick={generate} disabled={busy}>
               {busy ? (
@@ -142,10 +178,10 @@ export default function Relatorios() {
               {busy ? 'Gerando…' : 'Gerar escala 5x2'}
             </Button>
             <Button size="sm" variant="outline" onClick={exportEscala} disabled={!res}>
-              <Download className="mr-1.5 h-4 w-4" /> Escala semanal (CSV)
+              <Download className="mr-1.5 h-4 w-4" /> Escala semanal
             </Button>
             <Button size="sm" variant="outline" onClick={exportDeficits} disabled={!res}>
-              <Download className="mr-1.5 h-4 w-4" /> Diagnóstico de déficits (CSV)
+              <Download className="mr-1.5 h-4 w-4" /> Diagnóstico de déficits
             </Button>
           </div>
         </CardContent>
@@ -154,46 +190,60 @@ export default function Relatorios() {
       {res && (
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-base">Resumo gerencial da escala gerada</CardTitle>
+            <CardTitle className="text-base">Resumo da escala gerada</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <K k="Cobertura" v={pct(res.coverage_pct)} />
               <K k="Horas descobertas" v={`${nf(res.uncovered_h, 1)} h`} />
               <K k="Horas escaladas" v={`${nf(res.total_work_h, 0)} h`} />
-              <K k="Blocos de déficit" v={String(res.deficits.length)} />
+              <K k="Contratações" v={res.hiring_total ? `+${res.hiring_total}` : '—'} />
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2">
-              <Badge variant={res.verdict === 'viável' ? 'default' : 'secondary'}>
-                {res.verdict}
+              <Badge variant={res.coverage_pct >= 99.5 ? 'default' : 'secondary'}>
+                {res.coverage_pct >= 99.5
+                  ? 'cobre a operação'
+                  : `cobre com +${res.hiring_total} contratações`}
               </Badge>
               <span className="text-xs text-slate-500">
-                {res.headcount} funcionários · {res.work_days} dias/semana · {res.hours}h ·{' '}
-                {res.elapsed_ms} ms
+                {res.headcount} funcionários · {res.work_days} dias · {res.limit_daily_h}h/dia ·{' '}
+                {res.hours}h semanais
               </span>
             </div>
+            {res.hiring.length > 0 && (
+              <div className="mt-3 rounded bg-slate-50 p-2 text-[11px] text-slate-700">
+                <b>Contratações por setor:</b>{' '}
+                {res.hiring.map((h) => `${h.sector} +${h.needed}`).join(' · ')}
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
 
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-base">Conclusão da análise de viabilidade</CardTitle>
+          <CardTitle className="text-base">Conclusão da análise</CardTitle>
         </CardHeader>
         <CardContent className="space-y-2 text-sm leading-relaxed text-slate-700">
           <p>
-            A operação pede <b>{nf(demandTotal, 0)} h</b> por semana e o quadro atual entrega{' '}
-            <b>{nf(capacity, 0)} h</b>: saldo de <b>{nf(capacity - demandTotal, 0)} h</b>.
+            A operação pede <b>{nf(demandWeek, 0)} h</b> por semana e o quadro atual entrega{' '}
+            <b>{nf(capacity, 0)} h</b>: saldo de{' '}
+            <b className={surplus < 0 ? 'text-red-600' : 'text-emerald-700'}>
+              {surplus >= 0 ? '+' : ''}
+              {nf(surplus, 0)} h
+            </b>
+            .
           </p>
           <p>
-            A migração para 5x2 corta a jornada semanal de cada pessoa, reduzindo a capacidade em
-            cerca de 9%. Como o quadro já está no limite, a cobertura completa passa a depender de
-            contratação ou de horas extras — e o simulador mostra o número exato para cada jornada.
+            O saldo não significa folga: a demanda é um <i>piso por horário</i> e as pessoas se
+            concentram nos mesmos turnos. A migração para 5x2 ainda corta cerca de 9% da capacidade
+            ao passar de 44 h para 40 h semanais. O simulador mostra quantas contratações fecham
+            cada cenário.
           </p>
           <p className="text-xs text-slate-500">
             Nenhum número é estimado: cada cenário é resolvido pelo motor sobre a equipe, os turnos
-            e a demanda cadastrados. Quando o motor não consegue fechar a cobertura, ele lista
-            setor, dia, horário, quantas pessoas faltam e qual restrição impediu.
+            e a demanda cadastrados. Quando a cobertura não fecha, o diagnóstico lista setor, dia,
+            horário, quantas pessoas faltam e a restrição que impediu.
           </p>
         </CardContent>
       </Card>
