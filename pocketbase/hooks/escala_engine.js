@@ -1,9 +1,4 @@
 // Motor de escalas — construtivo determinístico com reparo, sem dependência externa.
-// A cada passo escolhe o (funcionário, dia, turno) que mais reduz o déficit,
-// respeitando: dias de trabalho, 1 turno/dia, descanso mínimo, dias consecutivos,
-// disponibilidade de sábado/domingo, folga fixa e jornada contratual.
-// Toda a lógica fica dentro do callback: o JSVM do PocketBase não expõe o topo.
-
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -26,35 +21,50 @@ routerAdd(
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
 
-    // leitura robusta de um campo JSON que pode vir como objeto ou string
-    const asObj = (v) => {
-      if (v == null) return null
-      if (typeof v === 'string') {
+    // converte um valor JSON do PocketBase em lista de números, sem depender de
+    // Array.isArray (o runtime JSVM devolve os campos JSON como objetos simples)
+    const toNums = (v, n) => {
+      const out = []
+      if (v == null) {
+        for (let i = 0; i < n; i++) out.push(0)
+        return out
+      }
+      let o = v
+      if (typeof o === 'string') {
         try {
-          return JSON.parse(v)
+          o = JSON.parse(o)
         } catch (_) {
-          return null
+          o = null
         }
       }
-      return v
+      for (let i = 0; i < n; i++) {
+        let x = 0
+        if (o != null) {
+          const raw = o[i] !== undefined ? o[i] : o[String(i)]
+          x = Number(raw || 0)
+          if (!isFinite(x) || x < 0) x = 0
+        }
+        out.push(Math.round(x))
+      }
+      return out
     }
-    const dayProfile = (week, d) => {
-      const w = asObj(week)
-      if (!w) return []
-      if (Array.isArray(w)) return w[d] || []
-      const cand = [w[String(d)], w[d], w['d' + d]]
-      for (let i = 0; i < cand.length; i++) {
-        const v = asObj(cand[i])
-        if (Array.isArray(v)) return v
+    // perfil de um dia dentro do campo demand do setor
+    const profileOf = (week, d, n) => {
+      let w = week
+      if (typeof w === 'string') {
+        try {
+          w = JSON.parse(w)
+        } catch (_) {
+          w = null
+        }
       }
-      // objeto indexado por número serializado com outra forma: tenta as chaves
-      const keys = Object.keys(w)
-      if (keys.length === 7) {
-        const sorted = keys.sort()
-        const v = asObj(w[sorted[d]])
-        if (Array.isArray(v)) return v
-      }
-      return []
+      if (w == null) return toNums(null, n)
+      const direct = w[String(d)] !== undefined ? w[String(d)] : w[d]
+      if (direct !== undefined) return toNums(direct, n)
+      const keys = Object.keys(w).sort()
+      if (keys.length) return toNums(w[keys[d]], n)
+      // pode ser a propria lista de slots (sem separacao por dia)
+      return toNums(w, n)
     }
 
     const body = e.body || {}
@@ -134,20 +144,15 @@ routerAdd(
       const s = sectors[i]
       secName.push(s.get('nome'))
       secIdx[s.id] = i
-      const prof = dayProfile(s.get('demand'), 0)
-      const row = []
-      for (let t = 0; t < T; t++) {
-        const v = Number(prof[t] || 0)
-        row.push(v)
-        demandSum += v
-      }
+      const row = profileOf(s.get('demand'), 0, T)
+      for (let t = 0; t < T; t++) demandSum += row[t]
       secDemand.push(row)
     }
     const S = sectors.length
     if (demandSum === 0) {
       return e.json(400, {
         error:
-          'A demanda operacional está zerada: configure a matriz de demanda em Setores antes de gerar a escala.',
+          'A demanda operacional está zerada. Configure a matriz de demanda em Setores antes de gerar.',
       })
     }
 
@@ -264,7 +269,6 @@ routerAdd(
       for (let t = 0; t < T; t++) if (cv[t] && rem[t] > 0) rem[t]--
     }
 
-    // construção gulosa por maior ganho de cobertura
     const maxMoves = E * (workDays + capacity) + 10
     const guard = t0 + 50000
     let moves = 0
@@ -290,7 +294,6 @@ routerAdd(
       moves++
     }
 
-    // completar dias que ficaram abaixo do contrato
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < E; i++) {
         if (dayCount[i] >= workDays) continue
