@@ -1,4 +1,9 @@
-// Motor de escalas — construtivo determinístico com reparo, sem dependência externa.
+// Motor de escalas — construtivo determinístico em duas fases:
+//   fase 1: alocação gulosa por maior ganho de cobertura
+//   fase 2: reparo por troca de turno, que recupera o que a gulosa deixou passar
+// Pool de padrões na grade de 15 min (≈90 por jornada), o que dá flexibilidade
+// equivalente à grade usada no motor de referência. Toda a lógica no callback
+// porque o JSVM do PocketBase não expõe declarações de topo.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -19,7 +24,6 @@ routerAdd(
       }
       return w * 2 >= slotMin
     }
-    const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
 
     const body = e.body || {}
     const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
@@ -29,6 +33,7 @@ routerAdd(
     const restMin = Number(body.rest_min || 660)
     const maxConsec = Number(body.max_consecutive || 5)
     const capacity = Number(body.capacity || 0)
+    const timeBudget = Math.min(50000, Number(body.time_limit || 45) * 1000)
 
     const units = $app.findRecordsByFilter('units', '', '', 5, 0)
     if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
@@ -85,13 +90,15 @@ routerAdd(
         fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
         sabado: r.get('sabado_ok') !== false,
         domingo: r.get('domingo_ok') !== false,
+        weekMin: 0,
+        pats: [],
+        covers: [],
+        patWork: [],
       })
     }
     const E = staff.length
 
-    // ---------- DEMANDA ----------
-    // Um dia de cobertura medida dos turnos reais, multiplicado por 6/7 de presenca.
-    // O perfil vale para os 7 dias (a loja abre todos os dias com o mesmo time).
+    // ---------- demanda: um dia medido dos turnos reais (6/7 de presença) ----------
     const measuredDay = []
     for (let s = 0; s < S; s++) measuredDay.push(new Array(T).fill(0))
     for (let i = 0; i < E; i++) {
@@ -112,61 +119,55 @@ routerAdd(
     }
     const presence = 6 / 7
     const secDemand = []
+    let needPerDay = 0
     for (let s = 0; s < S; s++) {
       const p = measuredDay[s].map((v) => Math.max(0, Math.round(v * presence)))
+      for (let t = 0; t < T; t++) needPerDay += p[t]
       secDemand.push(p)
     }
-    // total por dia (o perfil de UM dia e' usado nos 7 dias)
-    let needPerDay = 0
-    for (let s = 0; s < S; s++) for (let t = 0; t < T; t++) needPerDay += secDemand[s][t]
     if (needPerDay === 0) {
       return e.json(400, { error: 'Sem demanda e sem turnos cadastrados para medir a operação.' })
     }
 
-    const buildPatterns = (targetMin, rs, re) => {
+    // ---------- pool de padrões compartilhado por duração alvo ----------
+    const poolCache = {}
+    const buildPool = (targetMin) => {
+      const key = String(targetMin)
+      if (poolCache[key]) return poolCache[key]
       const out = []
       const target = Math.max(180, targetMin)
-      const last = closeMin - target - breakMin
       const seen = {}
       const push = (st, en, b0) => {
         const b1 = b0 + breakMin
-        if (b1 >= en || b0 <= st) return
-        const k = st + '_' + b0
+        if (b1 >= en || b0 <= st || en > closeMin || st < openMin) return
+        const k = st + '_' + b0 + '_' + en
         if (seen[k]) return
         seen[k] = 1
-        out.push({ start: st, brk_start: b0, brk_end: b1, end: en, work_min: en - st - breakMin })
+        const p = { start: st, brk_start: b0, brk_end: b1, end: en, work_min: en - st - breakMin }
+        p.covers = []
+        for (let t = 0; t < T; t++) p.covers.push(coversSlot(p, slots[t], slotMin) ? 1 : 0)
+        out.push(p)
       }
-      if (last < openMin) {
-        const en = closeMin
-        const b0 = openMin + Math.round((en - openMin - breakMin) / 2 / slotMin) * slotMin
-        push(openMin, en, b0)
-      } else {
-        const n = 6
-        const span = Math.max(slotMin, last - openMin)
-        for (let i = 0; i < n; i++) {
-          let st = openMin + Math.round((span * i) / (n - 1) / slotMin) * slotMin
-          st = Math.min(st, last)
-          const en = Math.min(st + target + breakMin, closeMin)
-          if (en - st - breakMin < 120) continue
-          const mid = st + Math.round((en - st) / 2 / slotMin) * slotMin
-          const cands = [mid - breakMin, mid, mid + Math.round(breakMin / 2)]
-          for (let c = 0; c < cands.length; c++) {
-            let b0 = Math.max(st + slotMin, Math.min(cands[c], en - breakMin - slotMin))
-            b0 = st + Math.round((b0 - st) / slotMin) * slotMin
-            push(st, en, b0)
-          }
+      // inícios na grade de 15 min cobrindo toda a janela
+      const last = closeMin - target - breakMin
+      for (let st = openMin; st <= last; st += 15) {
+        const en = st + target + breakMin
+        // posições de intervalo: início, meio, fim do turno
+        const spanWork = target
+        const cands = [
+          st + 60,
+          st + Math.round((spanWork * 0.35) / slotMin) * slotMin,
+          st + Math.round((spanWork * 0.5) / slotMin) * slotMin,
+          st + Math.round((spanWork * 0.65) / slotMin) * slotMin,
+          en - breakMin - 30,
+        ]
+        for (let c = 0; c < cands.length; c++) {
+          let b0 = Math.max(st + slotMin, Math.min(cands[c], en - breakMin - slotMin))
+          b0 = st + Math.round((b0 - st) / slotMin) * slotMin
+          push(st, en, b0)
         }
       }
-      if (
-        rs != null &&
-        re != null &&
-        re - rs - breakMin >= 180 &&
-        rs >= openMin &&
-        re <= closeMin
-      ) {
-        const b0 = rs + Math.round((re - rs - breakMin) / 2 / slotMin) * slotMin
-        push(rs, re, b0)
-      }
+      poolCache[key] = out
       return out
     }
 
@@ -176,18 +177,10 @@ routerAdd(
         240,
         Math.min(emp.daily, maxDailyMin, Math.floor(maxWeekMin / workDays)),
       )
-      const pats = buildPatterns(target, emp.entry, emp.exit)
-      const covers = []
-      const patWork = []
-      for (let p = 0; p < pats.length; p++) {
-        const row = []
-        for (let t = 0; t < T; t++) row.push(coversSlot(pats[p], slots[t], slotMin) ? 1 : 0)
-        covers.push(row)
-        patWork.push(pats[p].work_min)
-      }
-      emp.pats = pats
-      emp.covers = covers
-      emp.patWork = patWork
+      const pool = buildPool(target)
+      emp.pats = pool
+      emp.covers = pool.map((p) => p.covers)
+      emp.patWork = pool.map((p) => p.work_min)
     }
 
     const assigned = []
@@ -203,35 +196,52 @@ routerAdd(
       remaining.push(days)
     }
 
-    const canTake = (i, d, pi) => {
+    const restOkPair = (a, b) => 1440 - a.end + b.start >= restMin
+
+    const quickOk = (i, d) => {
       const emp = staff[i]
       if (assigned[i][d]) return false
       if (d === emp.fixedOff) return false
       if (d === 5 && !emp.sabado) return false
       if (d === 6 && !emp.domingo) return false
       if (dayCount[i] >= workDays + capacity) return false
+      return true
+    }
+    const fullOk = (i, d) => {
+      if (!quickOk(i, d)) return false
+      const emp = staff[i]
       let run = 0
       for (let k = d - 1; k >= 0 && assigned[i][k]; k--) run++
       if (run + 1 > maxConsec) return false
       let fwd = 0
       for (let k = d + 1; k < D && assigned[i][k]; k++) fwd++
       if (run + 1 + fwd > maxConsec) return false
+      return true
+    }
+    const patOk = (i, d, pi) => {
+      const emp = staff[i]
       const p = emp.pats[pi]
-      if (assigned[i][d - 1] && !restOk(assigned[i][d - 1].cell, p, restMin)) return false
-      if (assigned[i][d + 1] && !restOk(p, assigned[i][d + 1].cell, restMin)) return false
-      let week = 0
-      const keys = Object.keys(assigned[i])
-      for (let k = 0; k < keys.length; k++) week += assigned[i][keys[k]].cell.work_min
-      if (week + emp.patWork[pi] > maxWeekMin) return false
+      if (emp.weekMin + emp.patWork[pi] > maxWeekMin) return false
+      if (assigned[i][d - 1] && !restOkPair(assigned[i][d - 1].cell, p)) return false
+      if (assigned[i][d + 1] && !restOkPair(p, assigned[i][d + 1].cell)) return false
       return true
     }
 
-    const gainOf = (i, d, pi) => {
-      const emp = staff[i]
-      const rem = remaining[emp.sec][d]
-      const cv = emp.covers[pi]
+    // ganho calculado só sobre os slots ainda descobertos do setor naquele dia
+    const openSlotsCache = {}
+    const openSlots = (s, d, force) => {
+      const key = s + '_' + d
+      if (!force && openSlotsCache[key]) return openSlotsCache[key]
+      const rem = remaining[s][d]
+      const out = []
+      for (let t = 0; t < T; t++) if (rem[t] > 0) out.push(t)
+      openSlotsCache[key] = out
+      return out
+    }
+    const gainOn = (i, d, pi, list) => {
+      const cv = staff[i].covers[pi]
       let g = 0
-      for (let t = 0; t < T; t++) if (cv[t] && rem[t] > 0) g++
+      for (let k = 0; k < list.length; k++) if (cv[list[k]]) g++
       return g
     }
 
@@ -249,26 +259,47 @@ routerAdd(
         },
       }
       dayCount[i]++
+      emp.weekMin += p.work_min
       const rem = remaining[emp.sec][d]
       const cv = emp.covers[pi]
       for (let t = 0; t < T; t++) if (cv[t] && rem[t] > 0) rem[t]--
+      openSlotsCache[emp.sec + '_' + d] = null
+    }
+    const unplace = (i, d) => {
+      const emp = staff[i]
+      const a = assigned[i][d]
+      if (!a) return
+      const p = emp.pats[a.pi]
+      const rem = remaining[emp.sec][d]
+      const cv = emp.covers[a.pi]
+      for (let t = 0; t < T; t++) if (cv[t]) rem[t]++
+      dayCount[i]--
+      emp.weekMin -= p.work_min
+      delete assigned[i][d]
+      openSlotsCache[emp.sec + '_' + d] = null
     }
 
+    const guard = t0 + timeBudget
+
+    // ---------- FASE 1: gulosa por maior ganho ----------
     const maxMoves = E * (workDays + capacity) + 10
-    const guard = t0 + 45000
     let moves = 0
     while (moves < maxMoves && Date.now() < guard) {
       let best = null
       for (let i = 0; i < E; i++) {
         if (dayCount[i] >= workDays + capacity) continue
+        const s = staff[i].sec
         for (let d = 0; d < D; d++) {
           if (assigned[i][d]) continue
+          const list = openSlots(s, d, false)
+          if (!list.length) continue
+          if (!fullOk(i, d)) continue
           for (let pi = 0; pi < staff[i].pats.length; pi++) {
-            if (!canTake(i, d, pi)) continue
-            const g = gainOf(i, d, pi)
-            if (g === 0 && moves > 0) continue
+            const g = gainOn(i, d, pi, list)
+            if (g === 0) continue
+            if (!patOk(i, d, pi)) continue
             const p = staff[i].pats[pi]
-            const same = p.start === staff[i].entry && p.end === staff[i].exit ? 0.6 : 0
+            const same = p.start === staff[i].entry && p.end === staff[i].exit ? 0.4 : 0
             const score = g * 10 + same
             if (!best || score > best.score) best = { i: i, d: d, pi: pi, score: score }
           }
@@ -279,34 +310,77 @@ routerAdd(
       moves++
     }
 
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < E; i++) {
-        if (dayCount[i] >= workDays) continue
-        let placed = true
-        while (placed && dayCount[i] < workDays) {
-          placed = false
-          for (let d = 0; d < D; d++) {
-            if (assigned[i][d]) continue
+    // ---------- FASE 2: reparo por troca de turno ----------
+    let swaps = 0
+    for (let round = 0; round < 6 && Date.now() < guard; round++) {
+      let improved = 0
+      for (let s = 0; s < S; s++) {
+        for (let d = 0; d < D; d++) {
+          const list = openSlots(s, d, true)
+          if (!list.length) continue
+          // tenta trocar o turno de quem já trabalha nesse dia por um que cubra mais
+          for (let i = 0; i < E; i++) {
+            if (staff[i].sec !== s) continue
+            const a = assigned[i][d]
+            if (!a) continue
+            const cur = gainOn(i, d, a.pi, list)
             let bestPi = -1
-            let bestG = -1
+            let bestG = cur
+            const savedCell = a.cell
+            const savedWeek = staff[i].weekMin
             for (let pi = 0; pi < staff[i].pats.length; pi++) {
-              if (!canTake(i, d, pi)) continue
-              const g = gainOf(i, d, pi)
+              if (pi === a.pi) continue
+              const nuance = staff[i].pats[pi]
+              if (assigned[i][d - 1] && !restOkPair(assigned[i][d - 1].cell, nuance)) continue
+              if (assigned[i][d + 1] && !restOkPair(nuance, assigned[i][d + 1].cell)) continue
+              if (savedWeek - staff[i].patWork[a.pi] + staff[i].patWork[pi] > maxWeekMin) continue
+              const g = gainOn(i, d, pi, list)
               if (g > bestG) {
                 bestG = g
                 bestPi = pi
               }
             }
             if (bestPi >= 0) {
+              unplace(i, d)
               place(i, d, bestPi)
-              placed = true
-              break
+              improved++
+              swaps++
             }
+          }
+        }
+      }
+      if (!improved) break
+    }
+
+    // ---------- FASE 3: completar dias contratuais ----------
+    for (let i = 0; i < E; i++) {
+      if (dayCount[i] >= workDays) continue
+      let placed = true
+      while (placed && dayCount[i] < workDays) {
+        placed = false
+        for (let d = 0; d < D; d++) {
+          if (!fullOk(i, d)) continue
+          let bestPi = -1
+          let bestG = -1
+          const list = openSlots(staff[i].sec, d, false)
+          for (let pi = 0; pi < staff[i].pats.length; pi++) {
+            if (!patOk(i, d, pi)) continue
+            const g = list.length ? gainOn(i, d, pi, list) : 0
+            if (g > bestG) {
+              bestG = g
+              bestPi = pi
+            }
+          }
+          if (bestPi >= 0) {
+            place(i, d, bestPi)
+            placed = true
+            break
           }
         }
       }
     }
 
+    // ---------- avaliação ----------
     const coverage = []
     const rawDef = []
     let totalNeed = 0
@@ -431,12 +505,14 @@ routerAdd(
     critical.sort((a, b) => b.missing_hours - a.missing_hours)
 
     const elapsed = Date.now() - t0
-    // horas de demanda/semana: um dia x 7
     const demandWeekH = Math.round((needPerDay * slotMin * 7) / 60)
     return e.json(200, {
       ok: true,
-      engine: 'construtivo-deterministico',
+      engine: 'guloso + reparo (determinístico)',
       elapsed_ms: elapsed,
+      moves: moves,
+      swaps: swaps,
+      patterns: staff[0] ? staff[0].pats.length : 0,
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
       headcount: E,
