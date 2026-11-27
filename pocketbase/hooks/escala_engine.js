@@ -1,11 +1,8 @@
-// Motor de escalas — algoritmo construtivo determinístico com reparo.
-// Sem dependência externa. A cada passo escolhe o par (funcionário, dia, turno)
-// que mais reduz o déficit de cobertura, respeitando:
-//   · exatamente `work_days` dias por semana, no máximo 1 turno por dia
-//   · descanso mínimo entre jornadas · máximo de dias consecutivos
-//   · disponibilidade de sábado/domingo e folga fixa
-//   · jornada diária e semanal contratual
-// Tudo dentro do callback: o runtime do PocketBase não expõe declarações de topo.
+// Motor de escalas — construtivo determinístico com reparo, sem dependência externa.
+// A cada passo escolhe o (funcionário, dia, turno) que mais reduz o déficit,
+// respeitando: dias de trabalho, 1 turno/dia, descanso mínimo, dias consecutivos,
+// disponibilidade de sábado/domingo, folga fixa e jornada contratual.
+// Toda a lógica fica dentro do callback: o JSVM do PocketBase não expõe o topo.
 
 routerAdd(
   'POST',
@@ -28,7 +25,59 @@ routerAdd(
       return w * 2 >= slotMin
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
-    const buildPatterns = (openMin, closeMin, slotMin, targetMin, breakMin, rs, re) => {
+
+    // leitura robusta de um campo JSON que pode vir como objeto ou string
+    const asObj = (v) => {
+      if (v == null) return null
+      if (typeof v === 'string') {
+        try {
+          return JSON.parse(v)
+        } catch (_) {
+          return null
+        }
+      }
+      return v
+    }
+    const dayProfile = (week, d) => {
+      const w = asObj(week)
+      if (!w) return []
+      if (Array.isArray(w)) return w[d] || []
+      const cand = [w[String(d)], w[d], w['d' + d]]
+      for (let i = 0; i < cand.length; i++) {
+        const v = asObj(cand[i])
+        if (Array.isArray(v)) return v
+      }
+      // objeto indexado por número serializado com outra forma: tenta as chaves
+      const keys = Object.keys(w)
+      if (keys.length === 7) {
+        const sorted = keys.sort()
+        const v = asObj(w[sorted[d]])
+        if (Array.isArray(v)) return v
+      }
+      return []
+    }
+
+    const body = e.body || {}
+    const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
+    const maxDailyMin = Number(body.max_daily_min || 480)
+    const maxWeekMin = Number(body.max_week_min || 2400)
+    const breakMin = Number(body.break_min || 60)
+    const restMin = Number(body.rest_min || 660)
+    const maxConsec = Number(body.max_consecutive || 5)
+    const capacity = Number(body.capacity || 0)
+
+    const units = $app.findRecordsByFilter('units', '', '', 5, 0)
+    if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
+    const unit = units[0]
+    const slotMin = Number(unit.get('slot_min') || 30)
+    const openMin = Number(unit.get('open_min') || 420)
+    const closeMin = Number(unit.get('close_min') || 1350)
+    const slots = []
+    for (let t = openMin; t < closeMin; t += slotMin) slots.push(t)
+    const T = slots.length
+    const D = 7
+
+    const buildPatterns = (targetMin, rs, re) => {
       const out = []
       const target = Math.max(180, targetMin)
       const last = closeMin - target - breakMin
@@ -75,42 +124,32 @@ routerAdd(
       return out
     }
 
-    const body = e.body || {}
-    const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
-    const maxDailyMin = Number(body.max_daily_min || 480)
-    const maxWeekMin = Number(body.max_week_min || 2400)
-    const breakMin = Number(body.break_min || 60)
-    const restMin = Number(body.rest_min || 660)
-    const maxConsec = Number(body.max_consecutive || 5)
-    const capacity = Number(body.capacity || 0)
-
-    const units = $app.findRecordsByFilter('units', '', '', 5, 0)
-    if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
-    const unit = units[0]
-    const slotMin = Number(unit.get('slot_min') || 30)
-    const openMin = Number(unit.get('open_min') || 420)
-    const closeMin = Number(unit.get('close_min') || 1350)
-    const slots = []
-    for (let t = openMin; t < closeMin; t += slotMin) slots.push(t)
-    const T = slots.length
-    const D = 7
-
     const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem', 100, 0)
     if (!sectors.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
     const secName = []
     const secIdx = {}
     const secDemand = []
+    let demandSum = 0
     for (let i = 0; i < sectors.length; i++) {
       const s = sectors[i]
       secName.push(s.get('nome'))
       secIdx[s.id] = i
-      const week = s.get('demand') || {}
-      const prof = week['0'] || []
+      const prof = dayProfile(s.get('demand'), 0)
       const row = []
-      for (let t = 0; t < T; t++) row.push(Number(prof[t] || 0))
+      for (let t = 0; t < T; t++) {
+        const v = Number(prof[t] || 0)
+        row.push(v)
+        demandSum += v
+      }
       secDemand.push(row)
     }
     const S = sectors.length
+    if (demandSum === 0) {
+      return e.json(400, {
+        error:
+          'A demanda operacional está zerada: configure a matriz de demanda em Setores antes de gerar a escala.',
+      })
+    }
 
     const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
     if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
@@ -134,7 +173,7 @@ routerAdd(
       const en = hm2min(r.get('saida'))
       const daily = Number(r.get('jornada_diaria_h') || 8) * 60
       const target = Math.max(240, Math.min(daily, maxDailyMin, Math.floor(maxWeekMin / workDays)))
-      const pats = buildPatterns(openMin, closeMin, slotMin, target, breakMin, st, en)
+      const pats = buildPatterns(target, st, en)
       const covers = []
       const patWork = []
       for (let p = 0; p < pats.length; p++) {
@@ -161,7 +200,6 @@ routerAdd(
     }
     const E = staff.length
 
-    // ---------- estado da construção ----------
     const assigned = []
     const dayCount = []
     for (let i = 0; i < E; i++) {
@@ -226,7 +264,7 @@ routerAdd(
       for (let t = 0; t < T; t++) if (cv[t] && rem[t] > 0) rem[t]--
     }
 
-    // ---------- construção gulosa por maior ganho ----------
+    // construção gulosa por maior ganho de cobertura
     const maxMoves = E * (workDays + capacity) + 10
     const guard = t0 + 50000
     let moves = 0
@@ -252,7 +290,7 @@ routerAdd(
       moves++
     }
 
-    // ---------- completar dias faltantes sem quebrar cobertura ----------
+    // completar dias que ficaram abaixo do contrato
     for (let pass = 0; pass < 2; pass++) {
       for (let i = 0; i < E; i++) {
         if (dayCount[i] >= workDays) continue
@@ -281,7 +319,6 @@ routerAdd(
       }
     }
 
-    // ---------- cobertura e diagnóstico ----------
     const coverage = []
     const rawDef = []
     let totalNeed = 0
