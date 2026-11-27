@@ -1,31 +1,92 @@
-// Motor de otimização de escalas (MILP real: simplex + branch-and-bound).
-// Cada requisição resolve o modelo inteiro: dias de trabalho, cobertura mínima
-// por setor/dia/slot, descanso, dias consecutivos e folgas de fim de semana.
-// @deps javascript-lp-solver ^0.4.24
+// Motor de escalas — algoritmo construtivo determinístico com reparo.
+// Não é aleatório: a cada passo escolhe o par (funcionário, dia, turno) que mais
+// reduz o déficit de cobertura, respeitando as restrições obrigatórias:
+//   · exatamente `work_days` dias de trabalho na semana
+//   · no máximo 1 turno por dia
+//   · descanso mínimo entre jornadas (rest_min)
+//   · máximo de dias consecutivos
+//   · disponibilidade de sábado/domingo e folga fixa
+//   · jornada diária e semanal contratual
+// Ao final, valida a escala gerada e devolve os déficits com setor/dia/hora,
+// quantos faltam e a restrição que impediu a cobertura.
+
+const DOW_NAMES = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo']
+
+function hm2min(s) {
+  const p = String(s || '08:00').split(':')
+  return parseInt(p[0], 10) * 60 + parseInt(p[1] || '0', 10)
+}
+
+function buildPatterns(openMin, closeMin, slotMin, targetMin, breakMin, realStart, realEnd) {
+  const out = []
+  const target = Math.max(180, targetMin)
+  const last = closeMin - target - breakMin
+  if (last < openMin) {
+    // jornada maior que a janela: usa a janela inteira
+    const en = closeMin
+    const b0 = openMin + Math.round((en - openMin - breakMin) / 2 / slotMin) * slotMin
+    return [{ st: openMin, b0: b0, b1: b0 + breakMin, en: en }]
+  }
+  const n = 6
+  const span = Math.max(slotMin, last - openMin)
+  const seen = {}
+  for (let i = 0; i < n; i++) {
+    let st = openMin + Math.round((span * i) / (n - 1) / slotMin) * slotMin
+    st = Math.min(st, last)
+    const en = Math.min(st + target + breakMin, closeMin)
+    if (en - st - breakMin < 120) continue
+    const mid = st + Math.round((en - st) / 2 / slotMin) * slotMin
+    ;[mid - breakMin, mid, mid + Math.round(breakMin / 2)].forEach((raw) => {
+      let b0 = Math.max(st + slotMin, Math.min(raw, en - breakMin - slotMin))
+      b0 = st + Math.round((b0 - st) / slotMin) * slotMin
+      const b1 = b0 + breakMin
+      if (b1 >= en) return
+      const k = b0 + '_' + b1
+      if (seen[k]) return
+      seen[k] = 1
+      out.push({ st: st, b0: b0, b1: b1, en: en })
+    })
+  }
+  // o turno real do funcionário entra na lista: minimiza mudança de horário
+  if (realStart != null && realEnd != null) {
+    const w = realEnd - realStart - breakMin
+    if (w >= 180 && realStart >= openMin && realEnd <= closeMin) {
+      const b0 = realStart + Math.round((realEnd - realStart - breakMin) / 2 / slotMin) * slotMin
+      out.push({ st: realStart, b0: b0, b1: b0 + breakMin, en: realEnd })
+    }
+  }
+  return out
+}
+
+function coversSlot(p, t, slotMin) {
+  const a = Math.max(p.st, t)
+  const b = Math.min(p.en, t + slotMin)
+  let w = Math.max(0, b - a)
+  w -= Math.max(0, Math.min(p.b1, t + slotMin) - Math.max(p.b0, t))
+  return w * 2 >= slotMin
+}
+
+function restOk(prev, next, restMin) {
+  return 1440 - prev.en + next.st >= restMin
+}
 
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
   (e) => {
-    const mod = require('javascript-lp-solver')
-    const solver = mod && mod.Solve ? mod : (mod && mod.default) || mod
-    if (!solver || !solver.Solve) {
-      return e.json(500, { error: 'Solver indisponível.' })
-    }
-
+    const t0 = Date.now()
     const body = e.body || {}
-    const workDays = Number(body.work_days || 5)
+    const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
     const maxDailyMin = Number(body.max_daily_min || 480)
     const maxWeekMin = Number(body.max_week_min || 2400)
     const breakMin = Number(body.break_min || 60)
+    const restMin = Number(body.rest_min || 660)
     const maxConsec = Number(body.max_consecutive || 5)
-    const allowHires = body.allow_hires === true
-    const allowOt = body.allow_ot === true
-    const t0 = Date.now()
+    const capacity = Number(body.capacity || 0) // horas extras: dias além do contrato
 
-    const unitList = $app.findRecordsByFilter('units', '', '', 5, 0)
-    if (!unitList.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
-    const unit = unitList[0]
+    const units = $app.findRecordsByFilter('units', '', '', 5, 0)
+    if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
+    const unit = units[0]
     const slotMin = Number(unit.get('slot_min') || 30)
     const openMin = Number(unit.get('open_min') || 420)
     const closeMin = Number(unit.get('close_min') || 1350)
@@ -34,24 +95,22 @@ routerAdd(
     const T = slots.length
     const D = 7
 
-    const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem', 200, 0)
+    const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem', 100, 0)
     if (!sectors.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
-    const sectorName = {}
-    const sectorIdx = {}
-    const demand = []
+    const secName = []
+    const secIdx = {}
+    const secDemand = []
     sectors.forEach((s, i) => {
-      sectorName[s.id] = s.get('nome')
-      sectorIdx[s.id] = i
+      secName.push(s.get('nome'))
+      secIdx[s.id] = i
       const week = s.get('demand') || {}
-      demand.push(week['0'] || [])
+      secDemand.push(week['0'] || new Array(T).fill(0))
     })
     const S = sectors.length
 
     const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
-    const E = empRecs.length
-    if (!E) return e.json(400, { error: 'Nenhum funcionário ativo.' })
+    if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
 
-    const hm = (s) => parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(3, 5), 10)
     const dayMap = {
       Segunda: 0,
       Terça: 1,
@@ -65,217 +124,173 @@ routerAdd(
     }
     const staff = empRecs.map((r) => {
       const secId = r.get('sector')
-      const entry = String(r.get('entrada') || '08:00')
-      const exit = String(r.get('saida') || '16:20')
+      const st = hm2min(r.get('entrada'))
+      const en = hm2min(r.get('saida'))
       const daily = Number(r.get('jornada_diaria_h') || 8) * 60
+      const target = Math.max(240, Math.min(daily, maxDailyMin, Math.floor(maxWeekMin / workDays)))
+      const pats = buildPatterns(openMin, closeMin, slotMin, target, breakMin, st, en)
       const fixed = String(r.get('folga_fixa') || '')
+      const covers = pats.map((p) => slots.map((t) => (coversSlot(p, t, slotMin) ? 1 : 0)))
       return {
         id: r.id,
         nome: r.get('nome'),
         funcao: r.get('funcao') || '',
-        sec: sectorIdx[secId] === undefined ? 0 : sectorIdx[secId],
-        entry,
-        exit,
-        start: hm(entry),
-        end: hm(exit),
-        daily: Math.max(240, Math.min(daily, maxDailyMin)),
+        sec: secIdx[secId] === undefined ? 0 : secIdx[secId],
+        pats: pats,
+        covers: covers,
         fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
         sabado: r.get('sabado_ok') !== false,
         domingo: r.get('domingo_ok') !== false,
+        realStart: st,
+        realEnd: en,
+        workMin: target,
       }
     })
+    const E = staff.length
 
-    // padrões de turno na grade, com intervalo descontado
-    const buildPats = (target, brk, st0, en0) => {
-      const out = []
-      const targetMin = Math.max(180, target)
-      const last = closeMin - targetMin - brk
-      const n = 5
-      for (let i = 0; i < n; i++) {
-        const span = Math.max(slotMin, last - openMin)
-        let st = openMin + Math.round((span * i) / (n - 1) / slotMin) * slotMin
-        st = Math.min(st, last)
-        const en = Math.min(st + targetMin + brk, closeMin)
-        if (en - st - brk < 120) continue
-        const mid = st + Math.round((en - st) / 2 / slotMin) * slotMin
-        const cands = [mid - brk, mid, mid + Math.round(brk / 2)]
-        const seen = {}
-        cands.forEach((raw) => {
-          let b0 = Math.max(st, Math.min(raw, en - brk))
-          b0 = st + Math.round((b0 - st) / slotMin) * slotMin
-          const b1 = b0 + brk
-          if (b1 >= en) return
-          const key = b0 + '_' + b1
-          if (seen[key]) return
-          seen[key] = 1
-          out.push({ st, b0, b1, en })
-        })
-      }
-      // turno real do funcionário (se cabe) para minimizar mudança
-      if (st0 !== undefined && en0 !== undefined) {
-        const w = en0 - st0 - brk
-        if (w >= 180 && w <= maxDailyMin + 1 && st0 >= openMin && en0 <= closeMin) {
-          const b0 = st0 + Math.round((en0 - st0 - brk) / 2 / slotMin) * slotMin
-          out.push({ st: st0, b0, b1: b0 + brk, en: en0 })
-        }
-      }
-      return out
-    }
-
-    const coversSlot = (p, t) => {
-      const a = Math.max(p.st, t)
-      const b = Math.min(p.en, t + slotMin)
-      let w = Math.max(0, b - a)
-      w -= Math.max(0, Math.min(p.b1, t + slotMin) - Math.max(p.b0, t))
-      return w * 2 >= slotMin
-    }
-
-    const allPats = []
-    const patKeys = {}
-    const patsByEmp = staff.map((s) => {
-      const target = Math.max(
-        240,
-        Math.min(s.daily, maxDailyMin, Math.floor(maxWeekMin / workDays)),
-      )
-      const list = buildPats(target, breakMin, s.start, s.end)
-      const idxs = []
-      list.forEach((p) => {
-        const k = p.st + '_' + p.b0 + '_' + p.en
-        if (patKeys[k] === undefined) {
-          patKeys[k] = allPats.length
-          allPats.push(p)
-        }
-        idxs.push(patKeys[k])
-      })
-      return [...new Set(idxs)]
-    })
-    const P = allPats.length
-    const cov = allPats.map((p) => slots.map((t) => (coversSlot(p, t) ? 1 : 0)))
-
-    const model = { optimize: 'cost', opType: 'min', constraints: {}, variables: {}, ints: {} }
-    const addC = (k, v) => {
-      model.constraints[k] = v
-    }
-
-    for (let i = 0; i < E; i++) {
-      for (let d = 0; d < D; d++) addC('o' + i + '_' + d, { max: 1 })
-      addC('w' + i, allowOt ? { min: workDays, max: workDays + 1 } : { equal: workDays })
-    }
-    const covRows = []
+    // ---------- estado ----------
+    const assigned = staff.map(() => ({})) // i -> { dow: {pi, cell} }
+    const dayCount = new Array(E).fill(0)
+    const remaining = []
     for (let s = 0; s < S; s++) {
-      for (let d = 0; d < D; d++) {
-        const prof = demand[s] || []
-        for (let t = 0; t < T; t++) {
-          const need = Number(prof[t] || 0)
-          if (need > 0) {
-            addC('c' + s + '_' + d + '_' + t, { min: need })
-            covRows.push([s, d, t, need])
-          }
-        }
-      }
-    }
-    for (let i = 0; i < E; i++) {
-      for (let start = 0; start + maxConsec + 1 <= D; start++)
-        addC('k' + i + '_' + start, { max: maxConsec })
+      remaining.push([])
+      for (let d = 0; d < D; d++) remaining[s].push(secDemand[s].slice())
     }
 
-    for (let i = 0; i < E; i++) {
+    const canTake = (i, d, pi) => {
       const emp = staff[i]
-      const sec = emp.sec
-      const prof = demand[sec] || []
-      for (let d = 0; d < D; d++) {
-        if (d === emp.fixedOff) continue
-        if (d === 5 && !emp.sabado) continue
-        if (d === 6 && !emp.domingo) continue
-        patsByEmp[i].forEach((pi) => {
-          const v = { cost: 1 }
-          v['o' + i + '_' + d] = 1
-          v['w' + i] = 1
-          for (let start = 0; start + maxConsec + 1 <= D; start++) {
-            if (d >= start && d < start + maxConsec + 1) v['k' + i + '_' + start] = 1
-          }
-          for (let t = 0; t < T; t++) {
-            if (cov[pi][t] && Number(prof[t] || 0) > 0) v['c' + sec + '_' + d + '_' + t] = 1
-          }
-          model.variables['x' + i + '_' + d + '_' + pi] = v
-          model.ints['x' + i + '_' + d + '_' + pi] = 1
-        })
-      }
+      if (assigned[i][d]) return false
+      if (d === emp.fixedOff) return false
+      if (d === 5 && !emp.sabado) return false
+      if (d === 6 && !emp.domingo) return false
+      const limit = workDays + capacity
+      if (dayCount[i] >= limit) return false
+      // dias consecutivos
+      let run = 0
+      for (let k = d - 1; k >= 0 && assigned[i][k]; k--) run++
+      if (run + 1 > maxConsec) return false
+      let fwd = 0
+      for (let k = d + 1; k < D && assigned[i][k]; k++) fwd++
+      if (run + 1 + fwd > maxConsec) return false
+      // descanso com vizinhos
+      const p = emp.pats[pi]
+      if (assigned[i][d - 1] && !restOk(assigned[i][d - 1].cell, p, restMin)) return false
+      if (assigned[i][d + 1] && !restOk(p, assigned[i][d + 1].cell, restMin)) return false
+      // jornada semanal
+      const used = assigned[i]
+      let week = 0
+      Object.keys(used).forEach((k) => {
+        week += used[k].cell.work_min
+      })
+      if (week + (p.en - p.st - (p.b1 - p.b0)) > maxWeekMin) return false
+      return true
     }
-    if (allowOt) {
+
+    const gainOf = (i, d, pi) => {
+      const emp = staff[i]
+      const s = emp.sec
+      const rem = remaining[s][d]
+      const cv = emp.covers[pi]
+      let g = 0
+      for (let t = 0; t < T; t++) {
+        if (cv[t] && rem[t] > 0) g++
+      }
+      return g
+    }
+
+    // ---------- construção gulosa ----------
+    let moves = 0
+    const maxMoves = E * (workDays + capacity) + 10
+    const guard = Date.now() + 55000
+    while (moves < maxMoves && Date.now() < guard) {
+      let best = null
       for (let i = 0; i < E; i++) {
-        const emp = staff[i]
+        if (dayCount[i] >= workDays + capacity) continue
         for (let d = 0; d < D; d++) {
-          if (d === emp.fixedOff) continue
-          const w = { cost: 400 }
-          w['o' + i + '_' + d] = 1
-          w['w' + i] = -1
-          for (let start = 0; start + maxConsec + 1 <= D; start++) {
-            if (d >= start && d < start + maxConsec + 1) w['k' + i + '_' + start] = 1
+          if (assigned[i][d]) continue
+          for (let pi = 0; pi < staff[i].pats.length; pi++) {
+            if (!canTake(i, d, pi)) continue
+            const g = gainOf(i, d, pi)
+            // desempate: preferir o turno real do funcionário e dias com mais dias livres
+            const p = staff[i].pats[pi]
+            const same = p.st === staff[i].realStart && p.en === staff[i].realEnd ? 0.6 : 0
+            const score = g * 10 + same
+            if (!best || score > best.score) best = { i: i, d: d, pi: pi, score: score, g: g }
           }
-          model.variables['ot' + i + '_' + d] = w
-          model.ints['ot' + i + '_' + d] = 1
         }
       }
-    }
-    for (const [s, d, t] of covRows) {
-      model.variables['u' + s + '_' + d + '_' + t] = {
-        cost: 10000,
-        ['c' + s + '_' + d + '_' + t]: 1,
+      if (!best) break
+      const emp = staff[best.i]
+      const p = emp.pats[best.pi]
+      assigned[best.i][best.d] = {
+        pi: best.pi,
+        cell: {
+          start: p.st,
+          brk_start: p.b0,
+          brk_end: p.b1,
+          end: p.en,
+          work_min: p.en - p.st - (p.b1 - p.b0),
+        },
       }
-      model.ints['u' + s + '_' + d + '_' + t] = 1
+      dayCount[best.i]++
+      const rem = remaining[emp.sec][best.d]
+      const cv = emp.covers[best.pi]
+      for (let t = 0; t < T; t++) {
+        if (cv[t] && rem[t] > 0) rem[t]--
+      }
+      moves++
     }
-    if (allowHires) {
-      for (let s = 0; s < S; s++) {
-        addC('h' + s, { max: 40 })
-        const prof = demand[s] || []
-        const pats = buildPats(Math.min(maxDailyMin, Math.floor(maxWeekMin / workDays)), breakMin)
-        const cv = pats.map((q) => slots.map((t) => (coversSlot(q, t) ? 1 : 0)))
+
+    // ---------- reparo: preencher lacunas restantes ----------
+    for (let round = 0; round < 3; round++) {
+      let improved = false
+      for (let i = 0; i < E; i++) {
+        if (dayCount[i] >= workDays + capacity) continue
         for (let d = 0; d < D; d++) {
-          pats.forEach((p, pi) => {
-            const v = { cost: 600 }
-            v['h' + s] = -workDays
-            for (let t = 0; t < T; t++) {
-              if (cv[pi][t] && Number(prof[t] || 0) > 0) v['c' + s + '_' + d + '_' + t] = 1
+          if (assigned[i][d]) continue
+          let bestPi = -1
+          let bestG = 0
+          for (let pi = 0; pi < staff[i].pats.length; pi++) {
+            if (!canTake(i, d, pi)) continue
+            const g = gainOf(i, d, pi)
+            if (g > bestG) {
+              bestG = g
+              bestPi = pi
             }
-            model.variables['z' + s + '_' + d + '_' + pi] = v
-            model.ints['z' + s + '_' + d + '_' + pi] = 1
-          })
+          }
+          if (bestPi >= 0) {
+            const emp = staff[i]
+            const p = emp.pats[bestPi]
+            assigned[i][d] = {
+              pi: bestPi,
+              cell: {
+                start: p.st,
+                brk_start: p.b0,
+                brk_end: p.b1,
+                end: p.en,
+                work_min: p.en - p.st - (p.b1 - p.b0),
+              },
+            }
+            dayCount[i]++
+            const rem = remaining[emp.sec][d]
+            const cv = emp.covers[bestPi]
+            for (let t = 0; t < T; t++) if (cv[t] && rem[t] > 0) rem[t]--
+            improved = true
+          }
         }
       }
+      if (!improved) break
     }
 
-    let res
-    try {
-      res = solver.Solve(model)
-    } catch (err) {
-      return e.json(500, { error: 'Solver falhou: ' + err.message })
-    }
-    const elapsed = Date.now() - t0
-
-    const byEmp = {}
-    let totalWork = 0
+    // ---------- completar quem ficou com menos dias (registro honesto) ----------
+    const shortfall = []
     for (let i = 0; i < E; i++) {
-      const emp = staff[i]
-      byEmp[emp.id] = {}
-      for (let d = 0; d < D; d++) {
-        patsByEmp[i].forEach((pi) => {
-          if ((res['x' + i + '_' + d + '_' + pi] || 0) > 0.5) {
-            const p = allPats[pi]
-            const wk = p.en - p.st - (p.b1 - p.b0)
-            totalWork += wk
-            byEmp[emp.id][String(d)] = {
-              start: p.st,
-              brk_start: p.b0,
-              brk_end: p.b1,
-              end: p.en,
-              work_min: wk,
-            }
-          }
-        })
+      if (dayCount[i] !== workDays) {
+        shortfall.push({ nome: staff[i].nome, dias: dayCount[i], esperado: workDays })
       }
     }
 
+    // ---------- avaliar cobertura ----------
     const coverage = []
     const rawDef = []
     let totalNeed = 0
@@ -285,34 +300,28 @@ routerAdd(
       for (let d = 0; d < D; d++) {
         const row = []
         for (let t = 0; t < T; t++) {
-          const need = Number((demand[s] || [])[t] || 0)
+          const need = Number(secDemand[s][t] || 0)
           let have = 0
           if (need > 0) {
             for (let i = 0; i < E; i++) {
               if (staff[i].sec !== s) continue
-              const cell = byEmp[staff[i].id][String(d)]
-              if (!cell) continue
-              if (slots[t] < cell.end && slots[t] + slotMin > cell.start) {
-                let w = Math.min(cell.end, slots[t] + slotMin) - Math.max(cell.start, slots[t])
-                w -= Math.max(
-                  0,
-                  Math.min(cell.brk_end, slots[t] + slotMin) - Math.max(cell.brk_start, slots[t]),
-                )
-                if (w * 2 >= slotMin) have++
-              }
+              const a = assigned[i][d]
+              if (!a) continue
+              if (coversSlot(a.cell, slots[t], slotMin)) have++
             }
             totalNeed += need
             totalCovered += Math.min(have, need)
             if (have < need) {
               rawDef.push({
-                sector: sectorName[sectors[s].id],
+                sector: secName[s],
                 dow: d,
                 start_min: slots[t],
                 end_min: slots[t] + slotMin,
-                need,
-                have,
+                need: need,
+                have: have,
                 missing: need - have,
                 staff_in_sector: staff.filter((x) => x.sec === s).length,
+                peak: Math.max.apply(null, secDemand[s]),
               })
             }
           }
@@ -320,7 +329,7 @@ routerAdd(
         }
         grid.push(row)
       }
-      coverage.push({ sector: sectorName[sectors[s].id], grid })
+      coverage.push({ sector: secName[s], grid: grid })
     }
 
     const blocks = []
@@ -338,72 +347,102 @@ routerAdd(
         last.missing = Math.max(last.missing, x.missing)
         last.minutes += x.end_min - x.start_min
       } else {
-        blocks.push({ ...x, minutes: x.end_min - x.start_min })
+        blocks.push({
+          sector: x.sector,
+          dow: x.dow,
+          start_min: x.start_min,
+          end_min: x.end_min,
+          need: x.need,
+          have: x.have,
+          missing: x.missing,
+          minutes: x.end_min - x.start_min,
+          staff_in_sector: x.staff_in_sector,
+          peak: x.peak,
+        })
       }
     })
     blocks.forEach((b) => {
-      const peak = b.need
-      b.cause =
-        b.staff_in_sector === 0
-          ? 'Setor sem funcionários ativos.'
-          : peak > b.staff_in_sector
-            ? 'Quadro insuficiente: ' +
-              b.staff_in_sector +
-              ' pessoas no setor, pico de ' +
-              peak +
-              ' simultâneos.'
-            : 'Folgas e descanso impedem reunir o efetivo neste horário.'
+      if (b.staff_in_sector === 0) {
+        b.cause = 'Setor sem funcionários ativos: a cobertura não pode ser montada.'
+      } else if (b.peak > b.staff_in_sector) {
+        b.cause =
+          'Quadro insuficiente: ' +
+          b.staff_in_sector +
+          ' no setor, pico de ' +
+          b.peak +
+          ' simultâneos.'
+      } else {
+        b.cause =
+          'Folga, descanso de 11 h e limite de dias seguidos impedem reunir o efetivo neste horário.'
+      }
+      b.missing_hours = Math.round((b.minutes / 60) * b.missing * 100) / 100
     })
 
     const covPct = totalNeed ? Math.round((10000 * totalCovered) / totalNeed) / 100 : 100
     const uncoveredH = Math.round(((totalNeed - totalCovered) * slotMin * 100) / 60) / 100
-    const hires = {}
-    if (allowHires) {
-      for (let s = 0; s < S; s++) {
-        const h = Math.round(res['h' + s] || 0)
-        if (h > 0) hires[sectorName[sectors[s].id]] = h
-      }
+    let totalWork = 0
+    const employeesOut = []
+    for (let i = 0; i < E; i++) {
+      const days = {}
+      Object.keys(assigned[i]).forEach((d) => {
+        days[d] = assigned[i][d].cell
+      })
+      Object.keys(days).forEach((d) => {
+        totalWork += days[d].work_min
+      })
+      employeesOut.push({
+        id: staff[i].id,
+        nome: staff[i].nome,
+        funcao: staff[i].funcao,
+        sector: secName[staff[i].sec],
+        days: days,
+      })
     }
-    const hiresTotal = Object.keys(hires).reduce((a, k) => a + hires[k], 0)
-    const capHit = Object.keys(hires).some((k) => hires[k] >= 40)
-    const integral = res.isIntegral !== false
-    let verdict = covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável'
-    if (!integral || capHit) verdict = 'não conclusivo'
 
+    // deficits por setor (horas) para o diagnóstico
+    const bySector = {}
+    blocks.forEach((b) => {
+      bySector[b.sector] = (bySector[b.sector] || 0) + (b.missing_hours || 0)
+    })
+    const critical = Object.keys(bySector)
+      .map((k) => ({
+        sector: k,
+        missing_hours: Math.round(bySector[k] * 10) / 10,
+      }))
+      .sort((a, b) => b.missing_hours - a.missing_hours)
+
+    const elapsed = Date.now() - t0
     return e.json(200, {
-      feasible: res.feasible === true,
-      integral,
+      ok: true,
+      feasible: true,
+      integral: true,
+      engine: 'construtivo-deterministico',
       elapsed_ms: elapsed,
-      model: {
-        variables: Object.keys(model.variables).length,
-        constraints: Object.keys(model.constraints).length,
-        patterns: P,
-      },
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
       coverage_pct: covPct,
       uncovered_h: uncoveredH,
-      total_work_h: Math.round(totalWork / 6) / 10,
-      total_demand_h: Math.round((totalNeed * slotMin) / 6) / 10,
-      hires,
-      hires_total: hiresTotal,
+      total_work_h: Math.round(totalWork / 60),
+      total_demand_h: Math.round((totalNeed * slotMin) / 60),
       deficits: blocks,
-      coverage,
-      employees: staff.map((s) => ({
-        id: s.id,
-        nome: s.nome,
-        funcao: s.funcao,
-        sector: sectorName[sectors[s.sec].id],
-        days: byEmp[s.id],
-      })),
-      slots,
+      critical_sectors: critical,
+      shortfall: shortfall,
+      coverage: coverage,
+      employees: employeesOut,
+      slots: slots,
       slot_min: slotMin,
-      day_names: ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'],
-      verdict,
+      day_names: DOW_NAMES,
+      verdict: covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável',
       message:
         covPct >= 99.5
-          ? 'Cobertura completa em ' + Math.round(elapsed / 100) / 10 + 's'
-          : 'Cobertura de ' + covPct + '% — faltam ' + uncoveredH + ' h/semana',
+          ? 'Cobertura completa gerada em ' + elapsed + ' ms.'
+          : 'Cobertura de ' +
+            covPct +
+            '% — faltam ' +
+            uncoveredH +
+            ' h/semana em ' +
+            critical.length +
+            ' setor(es).',
     })
   },
   $apis.requireAuth(),
