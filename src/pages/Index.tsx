@@ -1,9 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { loadAll, nf, pct, DAYS, type Employee, type Sector } from '@/lib/escala'
+import { loadAll, nf, type Employee, type Sector } from '@/lib/escala'
 import { Users, Boxes, Clock, ArrowRight, Loader2, TrendingDown } from 'lucide-react'
 
 export default function Index() {
@@ -12,18 +11,20 @@ export default function Index() {
 
   useEffect(() => {
     loadAll()
-      .then((d) => setData(d))
+      .then(setData)
       .catch((e) => setErr(e.message))
   }, [])
 
   const stats = useMemo(() => {
     if (!data) return null
-    const slotH = 0.5
     const rows = data.sectors.map((s) => {
       const head = data.employees.filter((e) => e.sector === s.id)
       const capacity = head.reduce((a, e) => a + (e.jornada_semanal_h || 0), 0)
-      const prof = (s.demand && (s.demand['0'] || (s.demand as any)[0])) || []
-      const demand = prof.reduce((a: number, b: number) => a + (b || 0), 0) * slotH
+      const w: any = s.demand || {}
+      const prof: number[] = (w['0'] !== undefined ? w['0'] : w[0]) || []
+      // o perfil é de UM dia; a semana tem 7 dias
+      const demandDay = prof.reduce((a, b) => a + (b || 0), 0) * 0.5
+      const demand = demandDay * 7
       const peak = prof.length ? Math.max(...prof) : 0
       return {
         id: s.id,
@@ -31,6 +32,7 @@ export default function Index() {
         head: head.length,
         capacity,
         demand,
+        demandDay,
         peak,
         gap: capacity - demand,
       }
@@ -55,6 +57,7 @@ export default function Index() {
   }
 
   const { rows, capacity, demand, total } = stats
+  const ratio = demand ? capacity / demand : 0
 
   return (
     <div className="space-y-5">
@@ -89,8 +92,7 @@ export default function Index() {
         <CardHeader className="pb-3">
           <CardTitle className="text-base">Saldo por setor</CardTitle>
           <p className="text-xs text-slate-500">
-            Capacidade contratada contra a demanda medida dos turnos atuais (6 de 7 dias de
-            presença).
+            Capacidade contratada contra a demanda medida dos turnos atuais, na semana inteira.
           </p>
         </CardHeader>
         <CardContent className="overflow-x-auto p-0">
@@ -121,6 +123,14 @@ export default function Index() {
                   </td>
                 </tr>
               ))}
+              <tr className="border-t bg-slate-50 font-semibold">
+                <td className="px-4 py-2">Total</td>
+                <td className="px-3 py-2 text-right tabular-nums">{total}</td>
+                <td className="px-3 py-2 text-right tabular-nums">{nf(capacity, 0)} h</td>
+                <td className="px-3 py-2 text-right tabular-nums">{nf(demand, 0)} h</td>
+                <td className="px-3 py-2"></td>
+                <td className="px-3 py-2 text-right tabular-nums">{nf(capacity - demand, 0)} h</td>
+              </tr>
             </tbody>
           </table>
         </CardContent>
@@ -134,15 +144,13 @@ export default function Index() {
           <CardContent className="space-y-3 text-sm leading-relaxed">
             <p>
               A equipe entrega <b>{nf(capacity, 0)} h</b> por semana e a operação pede{' '}
-              <b>{nf(demand, 0)} h</b>. Saldo de{' '}
-              <b className={capacity >= demand ? 'text-emerald-700' : 'text-red-600'}>
-                {nf(capacity - demand, 0)} h
-              </b>
-              .
+              <b>{nf(demand, 0)} h</b>. A capacidade é <b>{nf(ratio, 2)}×</b> a demanda.
             </p>
             <p className="text-slate-600">
-              A 5x2 reduz a jornada de 44 h para 40 h: a capacidade cai ~9%, justamente no setor
-              mais apertado. Rode o simulador para ver quantas contratações fecham a conta.
+              Esse excedente não é folga confortável: a demanda é um <i>piso por horário</i> (o pico
+              de cada faixa), e as pessoas se concentram nos mesmos turnos. É por isso que a
+              cobertura do horário de pico falha mesmo com horas sobrando na semana — e é isso que o
+              motor mede.
             </p>
             <Button asChild size="sm">
               <Link to="/simulador">

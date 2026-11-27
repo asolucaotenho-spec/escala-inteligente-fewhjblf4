@@ -101,7 +101,6 @@ export default function Layout() {
   const [user, setUser] = useState(pb.authStore.model)
   const [open, setOpen] = useState(false)
   const loc = useLocation()
-  const nav = useNavigate()
 
   useEffect(() => {
     const unsub = () => setUser(pb.authStore.model)
@@ -173,9 +172,7 @@ export default function Layout() {
         </nav>
         <div className="border-t p-3">
           <div className="mb-2 rounded-lg bg-slate-50 px-3 py-2">
-            <div className="truncate text-xs font-medium">
-              {(user as any).nome_completo || (user as any).name || (user as any).email}
-            </div>
+            <div className="truncate text-xs font-medium">{user?.email}</div>
             <div className="text-[11px] text-slate-500">{roleLabel[role || ''] || 'Usuário'}</div>
           </div>
           <Button
@@ -184,7 +181,6 @@ export default function Layout() {
             className="w-full justify-center text-slate-600"
             onClick={() => {
               pb.authStore.clear()
-              nav('/')
             }}
           >
             <LogOut className="mr-2 h-4 w-4" /> Sair
@@ -206,7 +202,7 @@ export default function Layout() {
               {NAV.find((n) => n.to === loc.pathname)?.label || 'Escala Inteligente'}
             </h1>
             <p className="truncate text-[11px] text-slate-500">
-              69 posições · 7 setores · horário 08h–22h
+              69 posições · 7 setores · horário 08h–22h · todos os dias
             </p>
           </div>
         </header>
