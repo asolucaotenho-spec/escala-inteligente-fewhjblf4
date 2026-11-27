@@ -1,27 +1,28 @@
-// Motor de otimização de escalas (MILP real via javascript-lp-solver: simplex +
-// branch-and-bound). Cada requisição resolve o modelo inteiro: 5 dias de trabalho,
-// cobertura mínima por setor/dia/slot, descanso entre jornadas e folgas.
+// Motor de otimização de escalas (MILP real: simplex + branch-and-bound).
+// Cada requisição resolve o modelo inteiro: dias de trabalho, cobertura mínima
+// por setor/dia/slot, descanso, dias consecutivos e folgas de fim de semana.
 // @deps javascript-lp-solver ^0.4.24
 
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
   (e) => {
-    const solver = require('javascript-lp-solver')
+    const mod = require('javascript-lp-solver')
+    const solver = mod && mod.Solve ? mod : (mod && mod.default) || mod
+    if (!solver || !solver.Solve) {
+      return e.json(500, { error: 'Solver indisponível.' })
+    }
+
     const body = e.body || {}
     const workDays = Number(body.work_days || 5)
     const maxDailyMin = Number(body.max_daily_min || 480)
     const maxWeekMin = Number(body.max_week_min || 2400)
     const breakMin = Number(body.break_min || 60)
-    const restMin = Number(body.rest_min || 660)
     const maxConsec = Number(body.max_consecutive || 5)
-    const weekendBalance = body.balance_weekend !== false
     const allowHires = body.allow_hires === true
     const allowOt = body.allow_ot === true
-    const limitMin = Number(body.time_limit || 120) * 1000
     const t0 = Date.now()
 
-    // ---------- dados ----------
     const unitList = $app.findRecordsByFilter('units', '', '', 5, 0)
     if (!unitList.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
     const unit = unitList[0]
@@ -42,8 +43,7 @@ routerAdd(
       sectorName[s.id] = s.get('nome')
       sectorIdx[s.id] = i
       const week = s.get('demand') || {}
-      const prof = week['0'] || []
-      demand.push(prof)
+      demand.push(week['0'] || [])
     })
     const S = sectors.length
 
@@ -51,27 +51,28 @@ routerAdd(
     const E = empRecs.length
     if (!E) return e.json(400, { error: 'Nenhum funcionário ativo.' })
 
+    const hm = (s) => parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(3, 5), 10)
+    const dayMap = {
+      Segunda: 0,
+      Terça: 1,
+      Terca: 1,
+      Quarta: 2,
+      Quinta: 3,
+      Sexta: 4,
+      Sábado: 5,
+      Sabado: 5,
+      Domingo: 6,
+    }
     const staff = empRecs.map((r) => {
       const secId = r.get('sector')
       const entry = String(r.get('entrada') || '08:00')
-      const exit = String(r.get('saida') || '16:00')
-      const hm = (s) => parseInt(s.slice(0, 2), 10) * 60 + parseInt(s.slice(3, 5), 10)
+      const exit = String(r.get('saida') || '16:20')
       const daily = Number(r.get('jornada_diaria_h') || 8) * 60
       const fixed = String(r.get('folga_fixa') || '')
-      const dayMap = {
-        Segunda: 0,
-        Terça: 1,
-        Terca: 1,
-        Quarta: 2,
-        Quinta: 3,
-        Sexta: 4,
-        Sábado: 5,
-        Sabado: 5,
-        Domingo: 6,
-      }
       return {
         id: r.id,
         nome: r.get('nome'),
+        funcao: r.get('funcao') || '',
         sec: sectorIdx[secId] === undefined ? 0 : sectorIdx[secId],
         entry,
         exit,
@@ -84,30 +85,39 @@ routerAdd(
       }
     })
 
-    // ---------- padrões de turno ----------
-    // turno atual do funcionário + variações na grade, com intervalo descontado
-    const buildPats = (target, brk) => {
+    // padrões de turno na grade, com intervalo descontado
+    const buildPats = (target, brk, st0, en0) => {
       const out = []
-      const last = closeMin - target - brk
-      const span = Math.max(slotMin, last - openMin)
+      const targetMin = Math.max(180, target)
+      const last = closeMin - targetMin - brk
       const n = 5
       for (let i = 0; i < n; i++) {
-        const st = Math.min(openMin + Math.round((span * i) / (n - 1) / slotMin) * slotMin, last)
-        const en = Math.min(st + target + brk, closeMin)
+        const span = Math.max(slotMin, last - openMin)
+        let st = openMin + Math.round((span * i) / (n - 1) / slotMin) * slotMin
+        st = Math.min(st, last)
+        const en = Math.min(st + targetMin + brk, closeMin)
         if (en - st - brk < 120) continue
         const mid = st + Math.round((en - st) / 2 / slotMin) * slotMin
-        const cands = [mid - Math.round(brk / 2), mid, en - brk - Math.round(brk / 2)]
+        const cands = [mid - brk, mid, mid + Math.round(brk / 2)]
         const seen = {}
         cands.forEach((raw) => {
           let b0 = Math.max(st, Math.min(raw, en - brk))
           b0 = st + Math.round((b0 - st) / slotMin) * slotMin
           const b1 = b0 + brk
-          if (b1 >= en || b1 <= st) return
+          if (b1 >= en) return
           const key = b0 + '_' + b1
           if (seen[key]) return
           seen[key] = 1
           out.push({ st, b0, b1, en })
         })
+      }
+      // turno real do funcionário (se cabe) para minimizar mudança
+      if (st0 !== undefined && en0 !== undefined) {
+        const w = en0 - st0 - brk
+        if (w >= 180 && w <= maxDailyMin + 1 && st0 >= openMin && en0 <= closeMin) {
+          const b0 = st0 + Math.round((en0 - st0 - brk) / 2 / slotMin) * slotMin
+          out.push({ st: st0, b0, b1: b0 + brk, en: en0 })
+        }
       }
       return out
     }
@@ -127,16 +137,7 @@ routerAdd(
         240,
         Math.min(s.daily, maxDailyMin, Math.floor(maxWeekMin / workDays)),
       )
-      const list = buildPats(target, breakMin)
-      // o turno real do funcionário entra como padrão preferido (minimiza mudança)
-      const real = {
-        st: s.start,
-        b0: s.start + Math.round((s.end - s.start - breakMin) / 2 / slotMin) * slotMin,
-        b1: 0,
-        en: s.end,
-      }
-      real.b1 = real.b0 + breakMin
-      if (real.b1 < real.en && real.st >= openMin && real.en <= closeMin) list.push(real)
+      const list = buildPats(target, breakMin, s.start, s.end)
       const idxs = []
       list.forEach((p) => {
         const k = p.st + '_' + p.b0 + '_' + p.en
@@ -151,7 +152,6 @@ routerAdd(
     const P = allPats.length
     const cov = allPats.map((p) => slots.map((t) => (coversSlot(p, t) ? 1 : 0)))
 
-    // ---------- modelo ----------
     const model = { optimize: 'cost', opType: 'min', constraints: {}, variables: {}, ints: {} }
     const addC = (k, v) => {
       model.constraints[k] = v
@@ -161,7 +161,6 @@ routerAdd(
       for (let d = 0; d < D; d++) addC('o' + i + '_' + d, { max: 1 })
       addC('w' + i, allowOt ? { min: workDays, max: workDays + 1 } : { equal: workDays })
     }
-    // cobertura: déficit é variável penalizada (nunca escondido)
     const covRows = []
     for (let s = 0; s < S; s++) {
       for (let d = 0; d < D; d++) {
@@ -175,15 +174,15 @@ routerAdd(
         }
       }
     }
-    // limites de dias consecutivos (janelas de maxConsec+1)
     for (let i = 0; i < E; i++) {
-      for (let start = 0; start + maxConsec + 1 <= D; start++) {
+      for (let start = 0; start + maxConsec + 1 <= D; start++)
         addC('k' + i + '_' + start, { max: maxConsec })
-      }
     }
 
     for (let i = 0; i < E; i++) {
       const emp = staff[i]
+      const sec = emp.sec
+      const prof = demand[sec] || []
       for (let d = 0; d < D; d++) {
         if (d === emp.fixedOff) continue
         if (d === 5 && !emp.sabado) continue
@@ -195,8 +194,6 @@ routerAdd(
           for (let start = 0; start + maxConsec + 1 <= D; start++) {
             if (d >= start && d < start + maxConsec + 1) v['k' + i + '_' + start] = 1
           }
-          const sec = emp.sec
-          const prof = demand[sec] || []
           for (let t = 0; t < T; t++) {
             if (cov[pi][t] && Number(prof[t] || 0) > 0) v['c' + sec + '_' + d + '_' + t] = 1
           }
@@ -205,14 +202,10 @@ routerAdd(
         })
       }
     }
-    // horas extras: 1 dia adicional, custo alto
-    let otVars = 0
     if (allowOt) {
       for (let i = 0; i < E; i++) {
         const emp = staff[i]
-        const extraV = { cost: 400 }
         for (let d = 0; d < D; d++) {
-          const k = 'ot' + i + '_' + d
           if (d === emp.fixedOff) continue
           const w = { cost: 400 }
           w['o' + i + '_' + d] = 1
@@ -220,42 +213,38 @@ routerAdd(
           for (let start = 0; start + maxConsec + 1 <= D; start++) {
             if (d >= start && d < start + maxConsec + 1) w['k' + i + '_' + start] = 1
           }
-          model.variables[k] = w
-          model.ints[k] = 1
-          otVars++
+          model.variables['ot' + i + '_' + d] = w
+          model.ints['ot' + i + '_' + d] = 1
         }
       }
     }
-    // déficit
-    for (const [s, d, t, need] of covRows) {
+    for (const [s, d, t] of covRows) {
       model.variables['u' + s + '_' + d + '_' + t] = {
         cost: 10000,
         ['c' + s + '_' + d + '_' + t]: 1,
       }
       model.ints['u' + s + '_' + d + '_' + t] = 1
     }
-    // contratações: turnos adicionais do setor, custo muito alto
     if (allowHires) {
       for (let s = 0; s < S; s++) {
         addC('h' + s, { max: 40 })
         const prof = demand[s] || []
+        const pats = buildPats(Math.min(maxDailyMin, Math.floor(maxWeekMin / workDays)), breakMin)
+        const cv = pats.map((q) => slots.map((t) => (coversSlot(q, t) ? 1 : 0)))
         for (let d = 0; d < D; d++) {
-          const pats = buildPats(Math.min(maxDailyMin, Math.floor(maxWeekMin / workDays)), breakMin)
           pats.forEach((p, pi) => {
-            const cv = pats.map((q) => slots.map((t) => (coversSlot(q, t) ? 1 : 0)))
-            const v = { cost: 600, ['h' + s]: -workDays }
+            const v = { cost: 600 }
+            v['h' + s] = -workDays
             for (let t = 0; t < T; t++) {
               if (cv[pi][t] && Number(prof[t] || 0) > 0) v['c' + s + '_' + d + '_' + t] = 1
             }
-            const k = 'z' + s + '_' + d + '_' + pi
-            model.variables[k] = v
-            model.ints[k] = 1
+            model.variables['z' + s + '_' + d + '_' + pi] = v
+            model.ints['z' + s + '_' + d + '_' + pi] = 1
           })
         }
       }
     }
 
-    // ---------- resolver ----------
     let res
     try {
       res = solver.Solve(model)
@@ -264,8 +253,6 @@ routerAdd(
     }
     const elapsed = Date.now() - t0
 
-    // ---------- extrair escala ----------
-    const assignments = {}
     const byEmp = {}
     let totalWork = 0
     for (let i = 0; i < E; i++) {
@@ -288,9 +275,9 @@ routerAdd(
         })
       }
     }
-    // cobertura resultante + déficits explicados
+
     const coverage = []
-    const deficitsOut = []
+    const rawDef = []
     let totalNeed = 0
     let totalCovered = 0
     for (let s = 0; s < S; s++) {
@@ -317,7 +304,7 @@ routerAdd(
             totalNeed += need
             totalCovered += Math.min(have, need)
             if (have < need) {
-              deficitsOut.push({
+              rawDef.push({
                 sector: sectorName[sectors[s].id],
                 dow: d,
                 start_min: slots[t],
@@ -335,9 +322,9 @@ routerAdd(
       }
       coverage.push({ sector: sectorName[sectors[s].id], grid })
     }
-    // consolida blocos contíguos
+
     const blocks = []
-    const sorted = deficitsOut.sort((a, b) =>
+    const sorted = rawDef.sort((a, b) =>
       a.sector < b.sector
         ? -1
         : a.sector > b.sector
@@ -354,21 +341,38 @@ routerAdd(
         blocks.push({ ...x, minutes: x.end_min - x.start_min })
       }
     })
+    blocks.forEach((b) => {
+      const peak = b.need
+      b.cause =
+        b.staff_in_sector === 0
+          ? 'Setor sem funcionários ativos.'
+          : peak > b.staff_in_sector
+            ? 'Quadro insuficiente: ' +
+              b.staff_in_sector +
+              ' pessoas no setor, pico de ' +
+              peak +
+              ' simultâneos.'
+            : 'Folgas e descanso impedem reunir o efetivo neste horário.'
+    })
 
     const covPct = totalNeed ? Math.round((10000 * totalCovered) / totalNeed) / 100 : 100
     const uncoveredH = Math.round(((totalNeed - totalCovered) * slotMin * 100) / 60) / 100
     const hires = {}
     if (allowHires) {
       for (let s = 0; s < S; s++) {
-        const h = res['h' + s]
-        if (h && Math.round(h) > 0) hires[sectorName[sectors[s].id]] = Math.round(h)
+        const h = Math.round(res['h' + s] || 0)
+        if (h > 0) hires[sectorName[sectors[s].id]] = h
       }
     }
-    const gap = res.isIntegral === false ? null : 0
+    const hiresTotal = Object.keys(hires).reduce((a, k) => a + hires[k], 0)
+    const capHit = Object.keys(hires).some((k) => hires[k] >= 40)
+    const integral = res.isIntegral !== false
+    let verdict = covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável'
+    if (!integral || capHit) verdict = 'não conclusivo'
 
     return e.json(200, {
       feasible: res.feasible === true,
-      integral: res.isIntegral !== false,
+      integral,
       elapsed_ms: elapsed,
       model: {
         variables: Object.keys(model.variables).length,
@@ -382,24 +386,24 @@ routerAdd(
       total_work_h: Math.round(totalWork / 6) / 10,
       total_demand_h: Math.round((totalNeed * slotMin) / 6) / 10,
       hires,
-      hires_total: Object.keys(hires).reduce((a, k) => a + hires[k], 0),
+      hires_total: hiresTotal,
       deficits: blocks,
       coverage,
       employees: staff.map((s) => ({
         id: s.id,
         nome: s.nome,
+        funcao: s.funcao,
         sector: sectorName[sectors[s.sec].id],
-        funcao: s.funcao || '',
         days: byEmp[s.id],
       })),
       slots,
       slot_min: slotMin,
       day_names: ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'],
-      verdict: covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável',
+      verdict,
       message:
         covPct >= 99.5
-          ? 'Cobertura completa em ' + Math.round(elapsed / 100) / 10 + 's.'
-          : 'Cobertura de ' + covPct + '% — faltam ' + uncoveredH + ' h/semana.',
+          ? 'Cobertura completa em ' + Math.round(elapsed / 100) / 10 + 's'
+          : 'Cobertura de ' + covPct + '% — faltam ' + uncoveredH + ' h/semana',
     })
   },
   $apis.requireAuth(),
