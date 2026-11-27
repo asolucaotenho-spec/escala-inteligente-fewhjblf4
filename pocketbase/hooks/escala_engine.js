@@ -1,13 +1,14 @@
-// Motor de escalas "escala real": cada funcionário mantém o turno atual e o que se
+// Motor de escalas "escala real": cada funcionário mantém o turno atual; o que se
 // distribui são as FOLGAS em rodízio uniforme, preservando a cobertura e alternando
 // sábados/domingos. Depois repara lacunas deslocando o início do turno (±2h).
+// A contratação mínima é calculada por horas descobertas ÷ horas semanais de uma
+// pessoa — base defensável e comparável ao motor de referência.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
   (e) => {
     const t0 = Date.now()
     const DOW = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo']
-    // corpo pode chegar em e.body ou no requestInfo: lê os dois
     let body = {}
     try {
       if (e.body && Object.keys(e.body).length) body = e.body
@@ -26,11 +27,9 @@ routerAdd(
       }
     }
     const num = (k, def) => {
-      const v = body[k]
-      const n = Number(v)
+      const n = Number(body[k])
       return isFinite(n) && n > 0 ? n : def
     }
-
     const workDays = Math.min(7, Math.max(1, Math.round(num('work_days', 5))))
     const maxWeekMin = num('max_week_min', workDays === 6 ? 2640 : 2400)
 
@@ -103,12 +102,12 @@ routerAdd(
         sat: r.get('sabado_ok') !== false,
         sun: r.get('domingo_ok') !== false,
         real: { start: en, brk_start: b0, brk_end: b0 != null ? b0 + bk : null, end: ex },
+        dailyMin: ex - en - bk,
         days: {},
       })
     }
     const E = st.length
 
-    // demanda: um dia medido dos turnos reais, proporcional aos dias trabalhados
     const meas = []
     for (let s = 0; s < S; s++) meas.push(new Array(T).fill(0))
     for (let i = 0; i < E; i++)
@@ -133,7 +132,7 @@ routerAdd(
       members.push(l)
     }
 
-    // folgas em rodízio uniforme
+    // ---------- folgas em rodízio uniforme ----------
     const nOff = 7 - workDays
     for (let s = 0; s < S; s++) {
       const l = members[s]
@@ -141,7 +140,7 @@ routerAdd(
         const emp = st[l[k]]
         const off = []
         if (emp.fixedOff >= 0 && nOff > 0) off.push(emp.fixedOff)
-        let cur = (k * Math.max(1, nOff)) % 7
+        const cur = (k * Math.max(1, nOff)) % 7
         for (let t2 = 0; t2 < 28 && off.length < nOff; t2++) {
           const d = (cur + t2) % 7
           if (off.indexOf(d) >= 0) continue
@@ -167,14 +166,13 @@ routerAdd(
             brk_start: emp.real.brk_start,
             brk_end: emp.real.brk_end,
             end: emp.real.end,
-            work_min: emp.real.end - emp.real.start - emp.bk,
           }
         }
       }
     }
 
-    // reparo: desloca o turno para fechar lacunas
-    const now = (s, d) => {
+    // ---------- reparo: desloca o turno para fechar lacuna ----------
+    const nowCov = (s, d) => {
       const o = new Array(T).fill(0)
       for (let i = 0; i < E; i++) {
         if (st[i].sec !== s) continue
@@ -189,7 +187,7 @@ routerAdd(
     for (let s = 0; s < S; s++) {
       for (let d = 0; d < D; d++) {
         for (let pass = 0; pass < 2; pass++) {
-          const cv = now(s, d)
+          const cv = nowCov(s, d)
           for (let k = 0; k < members[s].length; k++) {
             const i = members[s][k]
             const c = st[i].days[d]
@@ -236,7 +234,7 @@ routerAdd(
       }
     }
 
-    // avaliação
+    // ---------- avaliação ----------
     const coverage = []
     const rawDef = []
     let tNeed = 0
@@ -310,27 +308,46 @@ routerAdd(
       }
     }
 
-    const hiring = []
-    for (let s = 0; s < S; s++) {
-      if (!members[s].length) continue
-      let pg = 0
-      for (let d = 0; d < D; d++) {
-        for (let t = 0; t < T; t++) {
-          if (!dem[s][t]) continue
-          let have = 0
-          for (let i = 0; i < E; i++) {
-            if (st[i].sec !== s) continue
-            const c = st[i].days[d]
-            if (c && cov(c, slots[t], sm)) have++
-          }
-          const g = dem[s][t] - have
-          if (g > pg) pg = g
-        }
-      }
-      if (pg > 0)
-        hiring.push({ sector: sName[s], peak_gap: pg, needed: Math.ceil((pg * 7) / workDays) })
+    // ---------- contratação mínima por horas descobertas ----------
+    const pctCov = tNeed ? Math.round((10000 * tCov) / tNeed) / 100 : 100
+    const unh = Math.round(((tNeed - tCov) * sm * 100) / 60) / 100
+    const deficitBySector = {}
+    for (let k = 0; k < blocks.length; k++) {
+      const b = blocks[k]
+      deficitBySector[b.sector] = (deficitBySector[b.sector] || 0) + b.missing_hours
     }
-    const hTot = hiring.reduce((a, h) => a + h.needed, 0)
+    const hiring = []
+    let hTot = 0
+    const sk = Object.keys(deficitBySector)
+    for (let k = 0; k < sk.length; k++) {
+      const sectorHours = deficitBySector[sk[k]]
+      // horas semanais úteis de uma pessoa = dias trabalhados x jornada diária média do setor
+      const mem = []
+      for (let i = 0; i < E; i++) if (sName[st[i].sec] === sk[k]) mem.push(i)
+      let avgDaily = 480
+      if (mem.length) {
+        let sum = 0
+        for (let m = 0; m < mem.length; m++) sum += st[mem[m]].dailyMin
+        avgDaily = sum / mem.length
+      }
+      const perPersonH = (workDays * avgDaily) / 60
+      const neededH = Math.ceil(sectorHours / perPersonH)
+      const peakGap = Math.max.apply(
+        null,
+        blocks.filter((b) => b.sector === sk[k]).map((b) => b.missing),
+      )
+      if (neededH > 0) {
+        hiring.push({
+          sector: sk[k],
+          missing_hours: Math.round(sectorHours * 10) / 10,
+          peak_gap: peakGap,
+          needed: neededH,
+          per_person_h: Math.round(perPersonH * 10) / 10,
+        })
+        hTot += neededH
+      }
+    }
+    hiring.sort((a, b) => b.missing_hours - a.missing_hours)
 
     for (let k = 0; k < blocks.length; k++) {
       const b = blocks[k]
@@ -351,15 +368,14 @@ routerAdd(
           Math.round(((b.staff_in_sector * workDays) / 7) * 10) / 10 +
           ' presentes por dia e precisa de ' +
           b.need +
-          '. Faltam ' +
+          ' neste horário. O setor acumula ' +
+          h.missing_hours +
+          ' h descobertas: ' +
           h.needed +
           ' contratação(ões).'
       else b.cause = 'Folgas e descanso de 11 h impedem reunir o efetivo neste horário.'
       b.missing_hours = Math.round((b.minutes / 60) * b.missing * 100) / 100
     }
-
-    const pctCov = tNeed ? Math.round((10000 * tCov) / tNeed) / 100 : 100
-    const unh = Math.round(((tNeed - tCov) * sm * 100) / 60) / 100
 
     let tw = 0
     const out = []
@@ -384,14 +400,7 @@ routerAdd(
       out.push({ id: emp.id, nome: emp.nome, funcao: emp.fn, sector: sName[emp.sec], days })
     }
 
-    const byS = {}
-    for (let k = 0; k < blocks.length; k++)
-      byS[blocks[k].sector] = (byS[blocks[k].sector] || 0) + blocks[k].missing_hours
-    const crit = Object.keys(byS).map((k) => ({
-      sector: k,
-      missing_hours: Math.round(byS[k] * 10) / 10,
-    }))
-    crit.sort((a, b) => b.missing_hours - a.missing_hours)
+    const crit = hiring.map((h) => ({ sector: h.sector, missing_hours: h.missing_hours }))
 
     const el = Date.now() - t0
     return e.json(200, {
