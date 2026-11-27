@@ -21,14 +21,8 @@ routerAdd(
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
 
-    // converte um valor JSON do PocketBase em lista de números, sem depender de
-    // Array.isArray (o runtime JSVM devolve os campos JSON como objetos simples)
     const toNums = (v, n) => {
       const out = []
-      if (v == null) {
-        for (let i = 0; i < n; i++) out.push(0)
-        return out
-      }
       let o = v
       if (typeof o === 'string') {
         try {
@@ -48,24 +42,6 @@ routerAdd(
       }
       return out
     }
-    // perfil de um dia dentro do campo demand do setor
-    const profileOf = (week, d, n) => {
-      let w = week
-      if (typeof w === 'string') {
-        try {
-          w = JSON.parse(w)
-        } catch (_) {
-          w = null
-        }
-      }
-      if (w == null) return toNums(null, n)
-      const direct = w[String(d)] !== undefined ? w[String(d)] : w[d]
-      if (direct !== undefined) return toNums(direct, n)
-      const keys = Object.keys(w).sort()
-      if (keys.length) return toNums(w[keys[d]], n)
-      // pode ser a propria lista de slots (sem separacao por dia)
-      return toNums(w, n)
-    }
 
     const body = e.body || {}
     const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
@@ -76,16 +52,63 @@ routerAdd(
     const maxConsec = Number(body.max_consecutive || 5)
     const capacity = Number(body.capacity || 0)
 
-    const units = $app.findRecordsByFilter('units', '', '', 5, 0)
-    if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
-    const unit = units[0]
-    const slotMin = Number(unit.get('slot_min') || 30)
-    const openMin = Number(unit.get('open_min') || 420)
-    const closeMin = Number(unit.get('close_min') || 1350)
+    const unitRows = $app
+      .db()
+      .newQuery('SELECT id, nome, open_min, close_min, slot_min FROM units LIMIT 1')
+      .all()
+    if (!unitRows.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
+    const unitRow = unitRows[0]
+    const slotMin = Number(unitRow.getInt('slot_min') || 30)
+    const openMin = Number(unitRow.getInt('open_min') || 420)
+    const closeMin = Number(unitRow.getInt('close_min') || 1350)
     const slots = []
     for (let t = openMin; t < closeMin; t += slotMin) slots.push(t)
     const T = slots.length
     const D = 7
+
+    // demanda lida por SQL: o campo JSON vem como texto e e' parseado aqui
+    const secRows = $app
+      .db()
+      .newQuery('SELECT id, nome, demand FROM sectors WHERE active = 1 ORDER BY ordem, nome')
+      .all()
+    if (!secRows.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
+    const secName = []
+    const secIdx = {}
+    const secDemand = []
+    let demandSum = 0
+    for (let i = 0; i < secRows.length; i++) {
+      const row = secRows[i]
+      const id = row.getString('id')
+      secName.push(row.getString('nome'))
+      secIdx[id] = i
+      let week = null
+      try {
+        week = JSON.parse(row.getString('demand') || '{}')
+      } catch (_) {
+        week = null
+      }
+      let prof = []
+      if (week != null) {
+        const direct = week['0'] !== undefined ? week['0'] : week[0]
+        if (direct !== undefined) {
+          prof = toNums(direct, T)
+        } else {
+          const keys = Object.keys(week).sort()
+          prof = keys.length ? toNums(week[keys[0]], T) : toNums(week, T)
+        }
+      } else {
+        prof = toNums(null, T)
+      }
+      for (let t = 0; t < T; t++) demandSum += prof[t]
+      secDemand.push(prof)
+    }
+    const S = secRows.length
+    if (demandSum === 0) {
+      return e.json(400, {
+        error:
+          'A demanda operacional está zerada. Configure a matriz de demanda em Setores antes de gerar.',
+      })
+    }
 
     const buildPatterns = (targetMin, rs, re) => {
       const out = []
@@ -134,30 +157,14 @@ routerAdd(
       return out
     }
 
-    const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem', 100, 0)
-    if (!sectors.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
-    const secName = []
-    const secIdx = {}
-    const secDemand = []
-    let demandSum = 0
-    for (let i = 0; i < sectors.length; i++) {
-      const s = sectors[i]
-      secName.push(s.get('nome'))
-      secIdx[s.id] = i
-      const row = profileOf(s.get('demand'), 0, T)
-      for (let t = 0; t < T; t++) demandSum += row[t]
-      secDemand.push(row)
-    }
-    const S = sectors.length
-    if (demandSum === 0) {
-      return e.json(400, {
-        error:
-          'A demanda operacional está zerada. Configure a matriz de demanda em Setores antes de gerar.',
-      })
-    }
-
-    const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
-    if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
+    const empRows = $app
+      .db()
+      .newQuery(
+        'SELECT id, nome, funcao, sector, entrada, saida, jornada_diaria_h, folga_fixa, sabado_ok, domingo_ok ' +
+          "FROM employees WHERE status = 'ativo' ORDER BY nome",
+      )
+      .all()
+    if (!empRows.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
 
     const dayMap = {
       Segunda: 0,
@@ -171,12 +178,12 @@ routerAdd(
       Domingo: 6,
     }
     const staff = []
-    for (let i = 0; i < empRecs.length; i++) {
-      const r = empRecs[i]
-      const secId = r.get('sector')
-      const st = hm2min(r.get('entrada'))
-      const en = hm2min(r.get('saida'))
-      const daily = Number(r.get('jornada_diaria_h') || 8) * 60
+    for (let i = 0; i < empRows.length; i++) {
+      const r = empRows[i]
+      const secId = r.getString('sector')
+      const st = hm2min(r.getString('entrada'))
+      const en = hm2min(r.getString('saida'))
+      const daily = Number(r.getFloat('jornada_diaria_h') || 8) * 60
       const target = Math.max(240, Math.min(daily, maxDailyMin, Math.floor(maxWeekMin / workDays)))
       const pats = buildPatterns(target, st, en)
       const covers = []
@@ -187,18 +194,18 @@ routerAdd(
         covers.push(row)
         patWork.push(pats[p].work_min)
       }
-      const fixed = String(r.get('folga_fixa') || '')
+      const fixed = String(r.getString('folga_fixa') || '')
       staff.push({
-        id: r.id,
-        nome: r.get('nome'),
-        funcao: r.get('funcao') || '',
+        id: r.getString('id'),
+        nome: r.getString('nome'),
+        funcao: r.getString('funcao') || '',
         sec: secIdx[secId] === undefined ? 0 : secIdx[secId],
         pats: pats,
         covers: covers,
         patWork: patWork,
         fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
-        sabado: r.get('sabado_ok') !== false,
-        domingo: r.get('domingo_ok') !== false,
+        sabado: r.getBool('sabado_ok') !== false,
+        domingo: r.getBool('domingo_ok') !== false,
         realStart: st,
         realEnd: en,
       })
