@@ -1,14 +1,17 @@
-/* Main App Component - Handles routing (using react-router-dom), query client and other providers - use this file to add all routes */
 import { BrowserRouter, Routes, Route } from 'react-router-dom'
 import { Toaster } from '@/components/ui/toaster'
 import { Toaster as Sonner } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import Index from './pages/Index'
+import Funcionarios from './pages/Funcionarios'
+import Setores from './pages/Setores'
+import Gerador from './pages/Gerador'
+import Simulador from './pages/Simulador'
+import Mapa from './pages/Mapa'
+import Relatorios from './pages/Relatorios'
+import Config from './pages/Config'
 import NotFound from './pages/NotFound'
 import Layout from './components/Layout'
-
-// ONLY IMPORT AND RENDER WORKING PAGES, NEVER ADD PLACEHOLDER COMPONENTS OR PAGES IN THIS FILE
-// AVOID REMOVING ANY CONTEXT PROVIDERS FROM THIS FILE (e.g. TooltipProvider, Toaster, Sonner)
 
 const App = () => (
   <BrowserRouter>
@@ -18,7 +21,13 @@ const App = () => (
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<Index />} />
-          {/* ADD ALL CUSTOM ROUTES MUST BE ADDED HERE */}
+          <Route path="/funcionarios" element={<Funcionarios />} />
+          <Route path="/setores" element={<Setores />} />
+          <Route path="/gerador" element={<Gerador />} />
+          <Route path="/simulador" element={<Simulador />} />
+          <Route path="/mapa" element={<Mapa />} />
+          <Route path="/relatorios" element={<Relatorios />} />
+          <Route path="/config" element={<Config />} />
         </Route>
         <Route path="*" element={<NotFound />} />
       </Routes>

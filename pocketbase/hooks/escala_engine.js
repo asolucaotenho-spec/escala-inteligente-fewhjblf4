@@ -1,4 +1,8 @@
-// Motor de escalas — construtivo determinístico com reparo, sem dependência externa.
+// Motor de escalas — construtivo determinístico com reparo.
+// A demanda de cada setor é medida dos próprios turnos dos funcionários
+// (6 de 7 dias de presença), exatamente como no motor validado: esse é o piso
+// operacional que a loja já cumpre hoje. Se existir demanda customizada no setor
+// e ela for legível, ela tem prioridade.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -20,8 +24,6 @@ routerAdd(
       return w * 2 >= slotMin
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
-
-    // converte qualquer representação do campo JSON em lista de T inteiros
     const toNums = (v, n) => {
       const out = []
       let o = v
@@ -32,15 +34,13 @@ routerAdd(
           o = null
         }
       }
-      if (o == null) {
-        for (let i = 0; i < n; i++) out.push(0)
-        return out
-      }
-      const keys = Object.keys(o)
+      const keys = o == null ? [] : Object.keys(o)
       for (let i = 0; i < n; i++) {
         let raw
-        if (o[i] !== undefined) raw = o[i]
-        else if (keys[i] !== undefined) raw = o[keys[i]]
+        if (o != null) {
+          if (o[i] !== undefined) raw = o[i]
+          else if (keys[i] !== undefined) raw = o[keys[i]]
+        }
         const x = Number(raw || 0)
         out.push(isFinite(x) && x > 0 ? Math.round(x) : 0)
       }
@@ -55,7 +55,6 @@ routerAdd(
     const restMin = Number(body.rest_min || 660)
     const maxConsec = Number(body.max_consecutive || 5)
     const capacity = Number(body.capacity || 0)
-    const debug = body.debug === true
 
     const units = $app.findRecordsByFilter('units', '', '', 5, 0)
     if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
@@ -70,59 +69,103 @@ routerAdd(
 
     const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem,nome', 100, 0)
     if (!sectors.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
+    const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
+    if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
 
     const secName = []
     const secIdx = {}
-    const secDemand = []
-    let demandSum = 0
-    let diag = null
     for (let i = 0; i < sectors.length; i++) {
-      const s = sectors[i]
-      secName.push(s.get('nome'))
-      secIdx[s.id] = i
-      const raw = s.get('demand')
-      let week = raw
-      if (typeof week === 'string') {
-        try {
-          week = JSON.parse(week)
-        } catch (_) {
-          week = null
-        }
-      }
-      let prof = []
-      if (week != null) {
-        const keys = Object.keys(week)
-        const first =
-          week['0'] !== undefined
-            ? week['0']
-            : week[0] !== undefined
-              ? week[0]
-              : keys.length
-                ? week[keys[0]]
-                : null
-        if (first != null) prof = toNums(first, T)
-        else prof = toNums(week, T)
-        if (i === 0) {
-          diag = {
-            rawType: typeof raw,
-            weekKeys: keys.slice(0, 8),
-            firstType: typeof first,
-            firstLen: first != null ? Object.keys(toNums(first, T)).length : 0,
-            sample: prof.slice(0, 6),
-            sum: prof.reduce((a, b) => a + b, 0),
-          }
-        }
-      }
-      for (let t = 0; t < T; t++) demandSum += prof[t]
-      secDemand.push(prof)
+      secName.push(sectors[i].get('nome'))
+      secIdx[sectors[i].id] = i
     }
     const S = sectors.length
-    if (demandSum === 0) {
-      return e.json(400, {
-        error:
-          'A demanda operacional está zerada. Configure a matriz de demanda em Setores antes de gerar.',
-        diag: diag,
+
+    const dayMap = {
+      Segunda: 0,
+      Terça: 1,
+      Terca: 1,
+      Quarta: 2,
+      Quinta: 3,
+      Sexta: 4,
+      Sábado: 5,
+      Sabado: 5,
+      Domingo: 6,
+    }
+    const staff = []
+    for (let i = 0; i < empRecs.length; i++) {
+      const r = empRecs[i]
+      const secId = r.get('sector')
+      const st = hm2min(r.get('entrada'))
+      const en = hm2min(r.get('saida'))
+      const brk = Number(r.get('intervalo_min') || 0)
+      const fixed = String(r.get('folga_fixa') || '')
+      staff.push({
+        id: r.id,
+        nome: r.get('nome'),
+        funcao: r.get('funcao') || '',
+        sec: secIdx[secId] === undefined ? 0 : secIdx[secId],
+        entry: st,
+        exit: en,
+        brk: brk,
+        daily: Number(r.get('jornada_diaria_h') || 8) * 60,
+        fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
+        sabado: r.get('sabado_ok') !== false,
+        domingo: r.get('domingo_ok') !== false,
       })
+    }
+    const E = staff.length
+
+    // ---------- demanda: piso medido dos turnos reais (6 de 7 dias) ----------
+    const measured = []
+    for (let s = 0; s < S; s++) measured.push(new Array(T).fill(0))
+    for (let i = 0; i < E; i++) {
+      const emp = staff[i]
+      const b0 =
+        emp.brk > 0
+          ? emp.entry + Math.round((emp.exit - emp.entry - emp.brk) / 2 / slotMin) * slotMin
+          : null
+      const cell = {
+        start: emp.entry,
+        end: emp.exit,
+        brk_start: b0,
+        brk_end: b0 != null ? b0 + emp.brk : null,
+      }
+      for (let t = 0; t < T; t++) {
+        if (coversSlot(cell, slots[t], slotMin)) measured[emp.sec][t]++
+      }
+    }
+    const presence = 6 / 7
+    const secDemand = []
+    const demandSource = []
+    for (let s = 0; s < S; s++) {
+      // tenta a demanda customizada do setor
+      const raw = sectors[s].get('demand')
+      let prof = null
+      try {
+        let w = raw
+        if (typeof w === 'string') w = JSON.parse(w)
+        if (w != null) {
+          const first = w['0'] !== undefined ? w['0'] : w[0] !== undefined ? w[0] : null
+          let cand = null
+          if (first !== undefined && first !== null && typeof first === 'object')
+            cand = toNums(first, T)
+          else if (Object.keys(w).length >= T) cand = toNums(w, T)
+          if (cand && cand.reduce((a, b) => a + b, 0) > 0) prof = cand
+        }
+      } catch (_) {
+        prof = null
+      }
+      if (!prof) {
+        prof = measured[s].map((v) => Math.max(0, Math.round(v * presence)))
+        demandSource.push('medida dos turnos')
+      } else {
+        demandSource.push('configurada')
+      }
+      secDemand.push(prof)
+    }
+    const demandSum = secDemand.reduce((a, row) => a + row.reduce((x, y) => x + y, 0), 0)
+    if (demandSum === 0) {
+      return e.json(400, { error: 'Sem demanda e sem turnos cadastrados para medir a operação.' })
     }
 
     const buildPatterns = (targetMin, rs, re) => {
@@ -172,29 +215,13 @@ routerAdd(
       return out
     }
 
-    const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
-    if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
-
-    const dayMap = {
-      Segunda: 0,
-      Terça: 1,
-      Terca: 1,
-      Quarta: 2,
-      Quinta: 3,
-      Sexta: 4,
-      Sábado: 5,
-      Sabado: 5,
-      Domingo: 6,
-    }
-    const staff = []
-    for (let i = 0; i < empRecs.length; i++) {
-      const r = empRecs[i]
-      const secId = r.get('sector')
-      const st = hm2min(r.get('entrada'))
-      const en = hm2min(r.get('saida'))
-      const daily = Number(r.get('jornada_diaria_h') || 8) * 60
-      const target = Math.max(240, Math.min(daily, maxDailyMin, Math.floor(maxWeekMin / workDays)))
-      const pats = buildPatterns(target, st, en)
+    for (let i = 0; i < E; i++) {
+      const emp = staff[i]
+      const target = Math.max(
+        240,
+        Math.min(emp.daily, maxDailyMin, Math.floor(maxWeekMin / workDays)),
+      )
+      const pats = buildPatterns(target, emp.entry, emp.exit)
       const covers = []
       const patWork = []
       for (let p = 0; p < pats.length; p++) {
@@ -203,23 +230,10 @@ routerAdd(
         covers.push(row)
         patWork.push(pats[p].work_min)
       }
-      const fixed = String(r.get('folga_fixa') || '')
-      staff.push({
-        id: r.id,
-        nome: r.get('nome'),
-        funcao: r.get('funcao') || '',
-        sec: secIdx[secId] === undefined ? 0 : secIdx[secId],
-        pats: pats,
-        covers: covers,
-        patWork: patWork,
-        fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
-        sabado: r.get('sabado_ok') !== false,
-        domingo: r.get('domingo_ok') !== false,
-        realStart: st,
-        realEnd: en,
-      })
+      emp.pats = pats
+      emp.covers = covers
+      emp.patWork = patWork
     }
-    const E = staff.length
 
     const assigned = []
     const dayCount = []
@@ -286,9 +300,8 @@ routerAdd(
     }
 
     const maxMoves = E * (workDays + capacity) + 10
-    const guard = t0 + 50000
+    const guard = t0 + 45000
     let moves = 0
-    let zeroGainMoves = 0
     while (moves < maxMoves && Date.now() < guard) {
       let best = null
       for (let i = 0; i < E; i++) {
@@ -298,19 +311,15 @@ routerAdd(
           for (let pi = 0; pi < staff[i].pats.length; pi++) {
             if (!canTake(i, d, pi)) continue
             const g = gainOf(i, d, pi)
-            if (g === 0 && zeroGainMoves > 0) continue
+            if (g === 0 && moves > 0) continue
             const p = staff[i].pats[pi]
-            const same = p.start === staff[i].realStart && p.end === staff[i].realEnd ? 0.6 : 0
+            const same = p.start === staff[i].entry && p.end === staff[i].exit ? 0.6 : 0
             const score = g * 10 + same
             if (!best || score > best.score) best = { i: i, d: d, pi: pi, score: score }
           }
         }
       }
-      if (!best) {
-        zeroGainMoves++
-        if (zeroGainMoves > 1) break
-        continue
-      }
+      if (!best) break
       place(best.i, best.d, best.pi)
       moves++
     }
@@ -419,18 +428,16 @@ routerAdd(
     }
     for (let k = 0; k < blocks.length; k++) {
       const b = blocks[k]
-      if (b.staff_in_sector === 0) {
-        b.cause = 'Setor sem funcionários ativos: impossível montar cobertura.'
-      } else if (b.peak > b.staff_in_sector) {
+      if (b.staff_in_sector === 0) b.cause = 'Setor sem funcionários ativos.'
+      else if (b.peak > b.staff_in_sector)
         b.cause =
           'Quadro insuficiente: ' +
           b.staff_in_sector +
           ' no setor, pico de ' +
           b.peak +
           ' simultâneos.'
-      } else {
+      else
         b.cause = 'Folga, descanso de 11 h e limite de dias seguidos impedem reunir o efetivo aqui.'
-      }
       b.missing_hours = Math.round((b.minutes / 60) * b.missing * 100) / 100
     }
 
@@ -447,9 +454,8 @@ routerAdd(
         days[keys[k]] = assigned[i][keys[k]].cell
         totalWork += assigned[i][keys[k]].cell.work_min
       }
-      if (keys.length !== workDays) {
+      if (keys.length !== workDays)
         shortfall.push({ nome: staff[i].nome, dias: keys.length, esperado: workDays })
-      }
       employeesOut.push({
         id: staff[i].id,
         nome: staff[i].nome,
@@ -465,15 +471,15 @@ routerAdd(
     }
     const critical = []
     const sk = Object.keys(bySector)
-    for (let k = 0; k < sk.length; k++) {
+    for (let k = 0; k < sk.length; k++)
       critical.push({ sector: sk[k], missing_hours: Math.round(bySector[sk[k]] * 10) / 10 })
-    }
     critical.sort((a, b) => b.missing_hours - a.missing_hours)
 
     const elapsed = Date.now() - t0
     return e.json(200, {
       ok: true,
       engine: 'construtivo-deterministico',
+      demand_source: demandSource,
       elapsed_ms: elapsed,
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
@@ -490,7 +496,6 @@ routerAdd(
       slots: slots,
       slot_min: slotMin,
       day_names: DOW,
-      diag: debug ? diag : undefined,
       verdict: covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável',
       message:
         covPct >= 99.5
