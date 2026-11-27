@@ -1,6 +1,8 @@
-// Motor de escalas "escala real": turnos atuais preservados (ajustados ao limite de
-// jornada do conjunto de regras), folgas em rodízio uniforme, reparo por deslocamento
-// de turno e contratação mínima por horas descobertas.
+// Motor de escalas "escala real".
+// A DEMANDA é fixa: medida da operação real (turnos originais do quadro, 6 de 7 dias
+// de presença). Ela não muda quando se simula 44h, 40h ou 36h — é o piso operacional.
+// A ESCALA é que se adapta: turnos encurtados ao limite do conjunto de regras, folgas
+// em rodízio uniforme, reparo por deslocamento de turno.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -31,7 +33,6 @@ routerAdd(
 
     const workDays = Math.min(7, Math.max(1, Math.round(num('work_days', 5))))
     const maxWeekMin = num('max_week_min', workDays === 6 ? 2640 : 2400)
-    // jornada diária máxima que o conjunto de regras permite
     const limitDaily = Math.floor(maxWeekMin / workDays)
 
     const hm2min = (s) => {
@@ -86,20 +87,30 @@ routerAdd(
     let adjustedTurns = 0
     for (let i = 0; i < emps.length; i++) {
       const r = emps[i]
-      let en = hm2min(r.get('entrada'))
-      let ex = hm2min(r.get('saida'))
+      const oEn = hm2min(r.get('entrada'))
+      const oEx = hm2min(r.get('saida'))
       const bk = Number(r.get('intervalo_min') || 0)
-      let daily = ex - en - bk
-      // Aplica o limite de jornada do conjunto de regras: se o turno real é mais longo
-      // que a jornada permitida, encurta mantendo o mesmo início (o fim se antecipa).
+      const oDaily = oEx - oEn - bk
+
+      // turno ORIGINAL: base da medição da demanda (não muda entre cenários)
+      const oB0 = bk > 0 ? oEn + Math.round((oEx - oEn - bk) / 2 / sm) * sm : null
+      const origCell = {
+        start: oEn,
+        brk_start: oB0,
+        brk_end: oB0 != null ? oB0 + bk : null,
+        end: oEx,
+      }
+
+      // turno PRATICADO: encurtado ao limite do conjunto de regras
+      let en = oEn
+      let ex = oEx
+      let daily = oDaily
       if (daily > limitDaily) {
-        const excess = daily - limitDaily
-        ex = ex - excess
+        ex = en + limitDaily + bk
         daily = limitDaily
         adjustedTurns++
       }
-      if (ex <= en + 60) {
-        // turno inviável depois do ajuste: usa metade da janela
+      if (ex <= en + 120) {
         en = openMin
         ex = openMin + limitDaily + bk
         daily = limitDaily
@@ -117,6 +128,7 @@ routerAdd(
         fixedOff: dm[fo] === undefined ? -1 : dm[fo],
         sat: r.get('sabado_ok') !== false,
         sun: r.get('domingo_ok') !== false,
+        orig: origCell,
         real: { start: en, brk_start: b0, brk_end: b0 != null ? b0 + bk : null, end: ex },
         dailyMin: daily,
         days: {},
@@ -124,16 +136,16 @@ routerAdd(
     }
     const E = st.length
 
-    // demanda: um dia medido dos turnos ajustados, proporcional aos dias trabalhados
+    // DEMANDA FIXA: medida dos turnos ORIGINAIS da operação real, 6 de 7 dias
     const meas = []
     for (let s = 0; s < S; s++) meas.push(new Array(T).fill(0))
     for (let i = 0; i < E; i++)
-      for (let t = 0; t < T; t++) if (cov(st[i].real, slots[t], sm)) meas[st[i].sec][t]++
-    const pres = Math.min(1, workDays / 7)
+      for (let t = 0; t < T; t++) if (cov(st[i].orig, slots[t], sm)) meas[st[i].sec][t]++
+    const presence = 6 / 7
     const dem = []
     let needDay = 0
     for (let s = 0; s < S; s++) {
-      const p = meas[s].map((v) => Math.max(0, Math.round(v * pres)))
+      const p = meas[s].map((v) => Math.max(0, Math.round(v * presence)))
       for (let t = 0; t < T; t++) needDay += p[t]
       dem.push(p)
     }
@@ -331,34 +343,20 @@ routerAdd(
     for (let k = 0; k < blocks.length; k++)
       defBySec[blocks[k].sector] = (defBySec[blocks[k].sector] || 0) + blocks[k].missing_hours
 
-    // contratação mínima: horas descobertas / horas semanais de uma pessoa
+    // contratação mínima: horas descobertas ÷ horas semanais que uma pessoa entrega
+    const perPersonH = (workDays * limitDaily) / 60
     const hiring = []
     let hTot = 0
     const sk = Object.keys(defBySec)
     for (let k = 0; k < sk.length; k++) {
       const sector = sk[k]
-      let sumDaily = 0
-      let n = 0
-      for (let i = 0; i < E; i++)
-        if (sName[st[i].sec] === sector) {
-          sumDaily += st[i].dailyMin
-          n++
-        }
-      const avgDaily = n ? sumDaily / n : limitDaily
-      const perPersonH = (workDays * avgDaily) / 60
       const secHours = defBySec[sector]
       const needed = Math.max(1, Math.ceil(secHours / perPersonH))
       const peak = Math.max.apply(
         null,
         blocks.filter((b) => b.sector === sector).map((b) => b.missing),
       )
-      hiring.push({
-        sector,
-        missing_hours: Math.round(secHours * 10) / 10,
-        per_person_h: Math.round(perPersonH * 10) / 10,
-        peak_gap: peak,
-        needed,
-      })
+      hiring.push({ sector, missing_hours: Math.round(secHours * 10) / 10, peak_gap: peak, needed })
       hTot += needed
     }
     hiring.sort((a, b) => b.missing_hours - a.missing_hours)
@@ -378,11 +376,13 @@ routerAdd(
         b.cause =
           'Com ' +
           workDays +
-          ' dias o setor tem ' +
+          ' dias e ' +
+          Math.round(limitDaily / 6) / 10 +
+          'h por dia, o setor tem ' +
           Math.round(((b.staff_in_sector * workDays) / 7) * 10) / 10 +
           ' presentes por dia e precisa de ' +
           b.need +
-          ' aqui. O setor acumula ' +
+          ' aqui. Acumula ' +
           h.missing_hours +
           ' h descobertas → ' +
           h.needed +
@@ -417,29 +417,24 @@ routerAdd(
     }
 
     const el = Date.now() - t0
-    const perPersonBase = (workDays * limitDaily) / 60
     return e.json(200, {
       ok: true,
       engine: 'rodízio de folgas + reparo de turno',
-      echo: {
-        work_days: workDays,
-        limit_daily_min: limitDaily,
-        adjusted_turns: adjustedTurns,
-        received: Object.keys(body),
-      },
+      echo: { work_days: workDays, limit_daily_min: limitDaily, adjusted_turns: adjustedTurns },
       elapsed_ms: el,
       adjustments: adj,
       adjusted_turns: adjustedTurns,
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
       limit_daily_h: Math.round(limitDaily / 6) / 10,
-      per_person_h: Math.round(perPersonBase * 10) / 10,
+      per_person_h: Math.round(perPersonH * 10) / 10,
       headcount: E,
       coverage_pct: pctCov,
       uncovered_h: unh,
       total_work_h: Math.round(tw / 60),
       total_demand_h: Math.round((needDay * sm * 7) / 60),
       demand_per_day_h: Math.round((needDay * sm) / 60),
+      capacity_h: Math.round((E * workDays * limitDaily) / 60),
       deficits: blocks,
       critical_sectors: hiring.map((h) => ({ sector: h.sector, missing_hours: h.missing_hours })),
       hiring,
@@ -456,7 +451,9 @@ routerAdd(
         pctCov +
         '% com ' +
         Math.round(maxWeekMin / 60) +
-        'h semanais — faltam ' +
+        'h semanais (' +
+        Math.round(limitDaily / 6) / 10 +
+        'h/dia) — faltam ' +
         unh +
         ' h' +
         (hTot ? '; +' + hTot + ' contratação(ões).' : '.'),
