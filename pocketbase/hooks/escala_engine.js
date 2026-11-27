@@ -21,6 +21,7 @@ routerAdd(
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
 
+    // converte qualquer representação do campo JSON em lista de T inteiros
     const toNums = (v, n) => {
       const out = []
       let o = v
@@ -31,14 +32,17 @@ routerAdd(
           o = null
         }
       }
+      if (o == null) {
+        for (let i = 0; i < n; i++) out.push(0)
+        return out
+      }
+      const keys = Object.keys(o)
       for (let i = 0; i < n; i++) {
-        let x = 0
-        if (o != null) {
-          const raw = o[i] !== undefined ? o[i] : o[String(i)]
-          x = Number(raw || 0)
-          if (!isFinite(x) || x < 0) x = 0
-        }
-        out.push(Math.round(x))
+        let raw
+        if (o[i] !== undefined) raw = o[i]
+        else if (keys[i] !== undefined) raw = o[keys[i]]
+        const x = Number(raw || 0)
+        out.push(isFinite(x) && x > 0 ? Math.round(x) : 0)
       }
       return out
     }
@@ -51,62 +55,73 @@ routerAdd(
     const restMin = Number(body.rest_min || 660)
     const maxConsec = Number(body.max_consecutive || 5)
     const capacity = Number(body.capacity || 0)
+    const debug = body.debug === true
 
-    const unitRows = $app
-      .db()
-      .newQuery('SELECT id, nome, open_min, close_min, slot_min FROM units LIMIT 1')
-      .all()
-    if (!unitRows.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
-    const unitRow = unitRows[0]
-    const slotMin = Number(unitRow.getInt('slot_min') || 30)
-    const openMin = Number(unitRow.getInt('open_min') || 420)
-    const closeMin = Number(unitRow.getInt('close_min') || 1350)
+    const units = $app.findRecordsByFilter('units', '', '', 5, 0)
+    if (!units.length) return e.json(400, { error: 'Nenhuma unidade cadastrada.' })
+    const unit = units[0]
+    const slotMin = Number(unit.get('slot_min') || 30)
+    const openMin = Number(unit.get('open_min') || 420)
+    const closeMin = Number(unit.get('close_min') || 1350)
     const slots = []
     for (let t = openMin; t < closeMin; t += slotMin) slots.push(t)
     const T = slots.length
     const D = 7
 
-    // demanda lida por SQL: o campo JSON vem como texto e e' parseado aqui
-    const secRows = $app
-      .db()
-      .newQuery('SELECT id, nome, demand FROM sectors WHERE active = 1 ORDER BY ordem, nome')
-      .all()
-    if (!secRows.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
+    const sectors = $app.findRecordsByFilter('sectors', 'active = true', 'ordem,nome', 100, 0)
+    if (!sectors.length) return e.json(400, { error: 'Nenhum setor cadastrado.' })
+
     const secName = []
     const secIdx = {}
     const secDemand = []
     let demandSum = 0
-    for (let i = 0; i < secRows.length; i++) {
-      const row = secRows[i]
-      const id = row.getString('id')
-      secName.push(row.getString('nome'))
-      secIdx[id] = i
-      let week = null
-      try {
-        week = JSON.parse(row.getString('demand') || '{}')
-      } catch (_) {
-        week = null
+    let diag = null
+    for (let i = 0; i < sectors.length; i++) {
+      const s = sectors[i]
+      secName.push(s.get('nome'))
+      secIdx[s.id] = i
+      const raw = s.get('demand')
+      let week = raw
+      if (typeof week === 'string') {
+        try {
+          week = JSON.parse(week)
+        } catch (_) {
+          week = null
+        }
       }
       let prof = []
       if (week != null) {
-        const direct = week['0'] !== undefined ? week['0'] : week[0]
-        if (direct !== undefined) {
-          prof = toNums(direct, T)
-        } else {
-          const keys = Object.keys(week).sort()
-          prof = keys.length ? toNums(week[keys[0]], T) : toNums(week, T)
+        const keys = Object.keys(week)
+        const first =
+          week['0'] !== undefined
+            ? week['0']
+            : week[0] !== undefined
+              ? week[0]
+              : keys.length
+                ? week[keys[0]]
+                : null
+        if (first != null) prof = toNums(first, T)
+        else prof = toNums(week, T)
+        if (i === 0) {
+          diag = {
+            rawType: typeof raw,
+            weekKeys: keys.slice(0, 8),
+            firstType: typeof first,
+            firstLen: first != null ? Object.keys(toNums(first, T)).length : 0,
+            sample: prof.slice(0, 6),
+            sum: prof.reduce((a, b) => a + b, 0),
+          }
         }
-      } else {
-        prof = toNums(null, T)
       }
       for (let t = 0; t < T; t++) demandSum += prof[t]
       secDemand.push(prof)
     }
-    const S = secRows.length
+    const S = sectors.length
     if (demandSum === 0) {
       return e.json(400, {
         error:
           'A demanda operacional está zerada. Configure a matriz de demanda em Setores antes de gerar.',
+        diag: diag,
       })
     }
 
@@ -157,14 +172,8 @@ routerAdd(
       return out
     }
 
-    const empRows = $app
-      .db()
-      .newQuery(
-        'SELECT id, nome, funcao, sector, entrada, saida, jornada_diaria_h, folga_fixa, sabado_ok, domingo_ok ' +
-          "FROM employees WHERE status = 'ativo' ORDER BY nome",
-      )
-      .all()
-    if (!empRows.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
+    const empRecs = $app.findRecordsByFilter('employees', "status = 'ativo'", 'nome', 500, 0)
+    if (!empRecs.length) return e.json(400, { error: 'Nenhum funcionário ativo.' })
 
     const dayMap = {
       Segunda: 0,
@@ -178,12 +187,12 @@ routerAdd(
       Domingo: 6,
     }
     const staff = []
-    for (let i = 0; i < empRows.length; i++) {
-      const r = empRows[i]
-      const secId = r.getString('sector')
-      const st = hm2min(r.getString('entrada'))
-      const en = hm2min(r.getString('saida'))
-      const daily = Number(r.getFloat('jornada_diaria_h') || 8) * 60
+    for (let i = 0; i < empRecs.length; i++) {
+      const r = empRecs[i]
+      const secId = r.get('sector')
+      const st = hm2min(r.get('entrada'))
+      const en = hm2min(r.get('saida'))
+      const daily = Number(r.get('jornada_diaria_h') || 8) * 60
       const target = Math.max(240, Math.min(daily, maxDailyMin, Math.floor(maxWeekMin / workDays)))
       const pats = buildPatterns(target, st, en)
       const covers = []
@@ -194,18 +203,18 @@ routerAdd(
         covers.push(row)
         patWork.push(pats[p].work_min)
       }
-      const fixed = String(r.getString('folga_fixa') || '')
+      const fixed = String(r.get('folga_fixa') || '')
       staff.push({
-        id: r.getString('id'),
-        nome: r.getString('nome'),
-        funcao: r.getString('funcao') || '',
+        id: r.id,
+        nome: r.get('nome'),
+        funcao: r.get('funcao') || '',
         sec: secIdx[secId] === undefined ? 0 : secIdx[secId],
         pats: pats,
         covers: covers,
         patWork: patWork,
         fixedOff: dayMap[fixed] === undefined ? -1 : dayMap[fixed],
-        sabado: r.getBool('sabado_ok') !== false,
-        domingo: r.getBool('domingo_ok') !== false,
+        sabado: r.get('sabado_ok') !== false,
+        domingo: r.get('domingo_ok') !== false,
         realStart: st,
         realEnd: en,
       })
@@ -279,6 +288,7 @@ routerAdd(
     const maxMoves = E * (workDays + capacity) + 10
     const guard = t0 + 50000
     let moves = 0
+    let zeroGainMoves = 0
     while (moves < maxMoves && Date.now() < guard) {
       let best = null
       for (let i = 0; i < E; i++) {
@@ -288,7 +298,7 @@ routerAdd(
           for (let pi = 0; pi < staff[i].pats.length; pi++) {
             if (!canTake(i, d, pi)) continue
             const g = gainOf(i, d, pi)
-            if (g === 0 && moves > 0) continue
+            if (g === 0 && zeroGainMoves > 0) continue
             const p = staff[i].pats[pi]
             const same = p.start === staff[i].realStart && p.end === staff[i].realEnd ? 0.6 : 0
             const score = g * 10 + same
@@ -296,7 +306,11 @@ routerAdd(
           }
         }
       }
-      if (!best) break
+      if (!best) {
+        zeroGainMoves++
+        if (zeroGainMoves > 1) break
+        continue
+      }
       place(best.i, best.d, best.pi)
       moves++
     }
@@ -336,7 +350,9 @@ routerAdd(
     for (let s = 0; s < S; s++) {
       const grid = []
       let headcount = 0
+      let peak = 0
       for (let i = 0; i < E; i++) if (staff[i].sec === s) headcount++
+      for (let t = 0; t < T; t++) if (secDemand[s][t] > peak) peak = secDemand[s][t]
       for (let d = 0; d < D; d++) {
         const row = []
         for (let t = 0; t < T; t++) {
@@ -360,7 +376,7 @@ routerAdd(
                 have: have,
                 missing: need - have,
                 staff_in_sector: headcount,
-                peak: Math.max.apply(null, secDemand[s]),
+                peak: peak,
               })
             }
           }
@@ -474,6 +490,7 @@ routerAdd(
       slots: slots,
       slot_min: slotMin,
       day_names: DOW,
+      diag: debug ? diag : undefined,
       verdict: covPct >= 99.5 ? 'viável' : covPct >= 85 ? 'parcialmente viável' : 'inviável',
       message:
         covPct >= 99.5
