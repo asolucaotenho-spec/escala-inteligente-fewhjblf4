@@ -1,8 +1,8 @@
 // Motor de escalas "escala real".
 // A DEMANDA é fixa: medida da operação real (turnos originais do quadro, 6 de 7 dias
-// de presença). Ela não muda quando se simula 44h, 40h ou 36h — é o piso operacional.
-// A ESCALA é que se adapta: turnos encurtados ao limite do conjunto de regras, folgas
-// em rodízio uniforme, reparo por deslocamento de turno.
+// de presença). A ESCALA se adapta: turnos encurtados ao limite do conjunto de regras,
+// folgas distribuídas por BALANCEAMENTO GLOBAL (nenhum dia fica sem ninguém por
+// coincidência de folgas) e reparo por deslocamento de turno.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -91,8 +91,6 @@ routerAdd(
       const oEx = hm2min(r.get('saida'))
       const bk = Number(r.get('intervalo_min') || 0)
       const oDaily = oEx - oEn - bk
-
-      // turno ORIGINAL: base da medição da demanda (não muda entre cenários)
       const oB0 = bk > 0 ? oEn + Math.round((oEx - oEn - bk) / 2 / sm) * sm : null
       const origCell = {
         start: oEn,
@@ -101,7 +99,6 @@ routerAdd(
         end: oEx,
       }
 
-      // turno PRATICADO: encurtado ao limite do conjunto de regras
       let en = oEn
       let ex = oEx
       let daily = oDaily
@@ -136,7 +133,7 @@ routerAdd(
     }
     const E = st.length
 
-    // DEMANDA FIXA: medida dos turnos ORIGINAIS da operação real, 6 de 7 dias
+    // DEMANDA FIXA: medida dos turnos ORIGINAIS, 6 de 7 dias
     const meas = []
     for (let s = 0; s < S; s++) meas.push(new Array(T).fill(0))
     for (let i = 0; i < E; i++)
@@ -161,32 +158,62 @@ routerAdd(
       members.push(l)
     }
 
-    // folgas em rodízio uniforme
+    // ---------- FOLGAS com BALANCEAMENTO GLOBAL ----------
+    // Para cada pessoa, escolhe os dias com MENOR número de colegas do setor já de folga,
+    // respeitando a folga fixa do cadastro, disponibilidade e o teto de fim de semana.
+    // Isso garante que nenhum dia fique descoberto só por coincidência de folgas.
     const nOff = 7 - workDays
+    const offCount = [] // por setor: [7] quantos folgam em cada dia
+    for (let s = 0; s < S; s++) offCount.push([0, 0, 0, 0, 0, 0, 0])
+
     for (let s = 0; s < S; s++) {
       const l = members[s]
+      // 1a passada: reserva as folgas FIXAS de todos, para o balanceamento enxergar
+      const pre = []
       for (let k = 0; k < l.length; k++) {
         const emp = st[l[k]]
         const off = []
-        if (emp.fixedOff >= 0 && nOff > 0) off.push(emp.fixedOff)
-        const cur = (k * Math.max(1, nOff)) % 7
-        for (let t2 = 0; t2 < 28 && off.length < nOff; t2++) {
-          const d = (cur + t2) % 7
+        if (emp.fixedOff >= 0 && nOff > 0) {
+          off.push(emp.fixedOff)
+          offCount[s][emp.fixedOff]++
+        }
+        pre.push(off)
+      }
+      // 2a passada: completa o restante escolhendo o dia menos ocupado
+      for (let k = 0; k < l.length; k++) {
+        const emp = st[l[k]]
+        const off = pre[k]
+        let guard = 0
+        while (off.length < nOff && guard++ < 40) {
+          let bestD = -1
+          let bestC = 1e9
+          let bestSat = 9
+          for (let d = 0; d < 7; d++) {
+            if (off.indexOf(d) >= 0) continue
+            if (d === 5 && !emp.sat) continue
+            if (d === 6 && !emp.sun) continue
+            const c = offCount[s][d]
+            // penaliza empilhar folgas no fim de semana: no máximo 1 dos dois dias
+            const alreadyWeekend = off.indexOf(5) >= 0 || off.indexOf(6) >= 0
+            const isWeekend = d === 5 || d === 6
+            const sat = isWeekend && alreadyWeekend ? 1 : 0
+            if (c < bestC || (c === bestC && sat < bestSat)) {
+              bestC = c
+              bestD = d
+              bestSat = sat
+            }
+          }
+          if (bestD < 0) break
+          off.push(bestD)
+          offCount[s][bestD]++
+        }
+        // fallback: se ainda faltar, aceita qualquer dia liberado
+        for (let d = 0; d < 7 && off.length < nOff; d++) {
           if (off.indexOf(d) >= 0) continue
           if (d === 5 && !emp.sat) continue
           if (d === 6 && !emp.sun) continue
           off.push(d)
-        }
-        if (emp.sat && emp.sun && nOff >= 1 && off.indexOf(5) >= 0 && off.indexOf(6) >= 0) {
-          off.splice(off.indexOf(k % 2 === 0 ? 6 : 5), 1)
-          for (let d = 0; d < 7 && off.length < nOff; d++) {
-            if (off.indexOf(d) >= 0 || d === 5 || d === 6) continue
-            off.push(d)
-          }
-        }
-        for (let d = 0; d < 7 && off.length < nOff; d++) {
-          if (off.indexOf(d) >= 0 || (d === 5 && !emp.sat) || (d === 6 && !emp.sun)) continue
-          off.push(d)
+          offCount[s][d]++
         }
         for (let d = 0; d < 7; d++) {
           if (off.indexOf(d) >= 0) continue
@@ -200,7 +227,47 @@ routerAdd(
       }
     }
 
-    // reparo por deslocamento de turno
+    // ---------- REPARO: se um setor ficou com dia vazio, troca folgas entre colegas ----------
+    // (acontece em setores muito pequenos; garante pelo menos 1 pessoa presente por dia)
+    let swaps = 0
+    for (let s = 0; s < S; s++) {
+      const l = members[s]
+      if (l.length < 2) continue
+      for (let d = 0; d < D && swaps < 200; d++) {
+        let present = 0
+        for (let k = 0; k < l.length; k++) if (st[l[k]].days[d]) present++
+        if (present > 0) continue
+        // nenhum presente: encontra um colega que folga em d e tenha outro dia com 2+ presentes
+        let done = false
+        for (let k = 0; k < l.length && !done; k++) {
+          const emp = st[l[k]]
+          if (emp.days[d]) continue
+          for (let e2 = 0; e2 < D && !done; e2++) {
+            if (e2 === d || !emp.days[e2]) continue
+            if (emp.fixedOff === e2) continue
+            // e2 pode virar folga? precisa ter ao menos 1 outro presente em e2
+            let otherPresent = 0
+            for (let m = 0; m < l.length; m++) {
+              if (l[m] === l[k]) continue
+              if (st[l[m]].days[e2]) otherPresent++
+            }
+            if (otherPresent < 1) continue
+            // troca: folga em e2, trabalha em d
+            delete emp.days[e2]
+            emp.days[d] = {
+              start: emp.real.start,
+              brk_start: emp.real.brk_start,
+              brk_end: emp.real.brk_end,
+              end: emp.real.end,
+            }
+            done = true
+            swaps++
+          }
+        }
+      }
+    }
+
+    // ---------- REPARO por deslocamento de turno ----------
     const nowCov = (s, d) => {
       const o = new Array(T).fill(0)
       for (let i = 0; i < E; i++) {
@@ -263,7 +330,7 @@ routerAdd(
       }
     }
 
-    // avaliação
+    // ---------- avaliação ----------
     const coverage = []
     const rawDef = []
     let tNeed = 0
@@ -343,7 +410,6 @@ routerAdd(
     for (let k = 0; k < blocks.length; k++)
       defBySec[blocks[k].sector] = (defBySec[blocks[k].sector] || 0) + blocks[k].missing_hours
 
-    // contratação mínima: horas descobertas ÷ horas semanais que uma pessoa entrega
     const perPersonH = (workDays * limitDaily) / 60
     const hiring = []
     let hTot = 0
@@ -419,10 +485,10 @@ routerAdd(
     const el = Date.now() - t0
     return e.json(200, {
       ok: true,
-      engine: 'rodízio de folgas + reparo de turno',
-      echo: { work_days: workDays, limit_daily_min: limitDaily, adjusted_turns: adjustedTurns },
+      engine: 'balanceamento de folgas + reparo de turno',
       elapsed_ms: el,
       adjustments: adj,
+      off_swaps: swaps,
       adjusted_turns: adjustedTurns,
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
