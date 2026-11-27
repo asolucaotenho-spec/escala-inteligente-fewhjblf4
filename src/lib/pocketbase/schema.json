@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-27T02:19:26.727Z",
+  "generatedAt": "2026-11-27T02:25:09.993Z",
   "collections": [
     {
       "name": "users",
@@ -29,20 +29,852 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": ["onCreate"]
+          "autodateTriggers": [
+            "onCreate"
+          ]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": ["onCreate", "onUpdate"]
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        },
+        {
+          "name": "role",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "admin",
+            "rh",
+            "gerente",
+            "supervisor",
+            "funcionario"
+          ]
+        },
+        {
+          "name": "nome_completo",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "employee",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
         "CREATE UNIQUE INDEX `idx_tokenKey__pb_users_auth_` ON `users` (`tokenKey`)",
         "CREATE UNIQUE INDEX `idx_email__pb_users_auth_` ON `users` (`email`) WHERE `email` != ''"
       ]
+    },
+    {
+      "name": "units",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "nome",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "empresa",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "open_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "close_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "slot_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "sectors",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "nome",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "unit",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "units"
+        },
+        {
+          "name": "open_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "close_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "min_staff",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "ideal_staff",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "peak",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "notes",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "borrow_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "ordem",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "active",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "demand",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "employees",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "nome",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "matricula",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "unit",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "units"
+        },
+        {
+          "name": "sector",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "sectors"
+        },
+        {
+          "name": "funcao",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "funcoes_secundarias",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "jornada_semanal_h",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "jornada_diaria_h",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "entrada",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "saida",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "intervalo_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "folga_fixa",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "sabado_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "domingo_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "contrato",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "ativo",
+            "ferias",
+            "afastado",
+            "desligado"
+          ]
+        },
+        {
+          "name": "custo_hora",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "obs",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX idx_emp_sector ON employees (sector)"
+      ]
+    },
+    {
+      "name": "rule_sets",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "nome",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "vigencia",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "pattern",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "6x1",
+            "5x2"
+          ]
+        },
+        {
+          "name": "work_days",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "max_daily_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "max_week_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "break_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "rest_min",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "max_consecutive",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "balance_weekend",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "allow_ot",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "approved",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "notes",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "schedules",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "unit",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "units"
+        },
+        {
+          "name": "week_start",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "rule",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "rule_sets"
+        },
+        {
+          "name": "kind",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "escala",
+            "simulacao"
+          ]
+        },
+        {
+          "name": "status",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "rascunho",
+            "aprovada",
+            "publicada"
+          ]
+        },
+        {
+          "name": "scenario",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "coverage_pct",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "uncovered_h",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "hires",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "work_hours",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "ot_hours",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "message",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "assignments",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "deficits",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "coverage",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created_by",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX idx_sched_week ON schedules (week_start)"
+      ]
+    },
+    {
+      "name": "absences",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "employee",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "employees"
+        },
+        {
+          "name": "tipo",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "falta",
+            "atestado",
+            "afastamento",
+            "ferias",
+            "demissao",
+            "atraso"
+          ]
+        },
+        {
+          "name": "data_ini",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "data_fim",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "obs",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "registrado",
+            "cancelado"
+          ]
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "requests",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "@request.auth.id != \"\"",
+        "delete": "@request.auth.id != \"\""
+      },
+      "fields": [
+        {
+          "name": "employee",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "employees"
+        },
+        {
+          "name": "user",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "users"
+        },
+        {
+          "name": "tipo",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "folga",
+            "troca"
+          ]
+        },
+        {
+          "name": "dow",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "obs",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": [
+            "pendente",
+            "aprovada",
+            "recusada"
+          ]
+        },
+        {
+          "name": "decided_by",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
+    },
+    {
+      "name": "audits",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\"",
+        "view": "@request.auth.id != \"\"",
+        "create": "@request.auth.id != \"\"",
+        "update": "",
+        "delete": ""
+      },
+      "fields": [
+        {
+          "name": "action",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "entity",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "detail",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "user_email",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate"
+          ]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": [
+            "onCreate",
+            "onUpdate"
+          ]
+        }
+      ],
+      "indexes": []
     }
   ]
 }
