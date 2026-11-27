@@ -1,8 +1,4 @@
-// Motor de escalas — construtivo determinístico com reparo.
-// A demanda de cada setor é medida dos próprios turnos dos funcionários
-// (6 de 7 dias de presença), exatamente como no motor validado: esse é o piso
-// operacional que a loja já cumpre hoje. Se existir demanda customizada no setor
-// e ela for legível, ela tem prioridade.
+// Motor de escalas — construtivo determinístico com reparo, sem dependência externa.
 routerAdd(
   'POST',
   '/backend/v1/escala/gerar',
@@ -24,28 +20,6 @@ routerAdd(
       return w * 2 >= slotMin
     }
     const restOk = (prev, next, restMin) => 1440 - prev.end + next.start >= restMin
-    const toNums = (v, n) => {
-      const out = []
-      let o = v
-      if (typeof o === 'string') {
-        try {
-          o = JSON.parse(o)
-        } catch (_) {
-          o = null
-        }
-      }
-      const keys = o == null ? [] : Object.keys(o)
-      for (let i = 0; i < n; i++) {
-        let raw
-        if (o != null) {
-          if (o[i] !== undefined) raw = o[i]
-          else if (keys[i] !== undefined) raw = o[keys[i]]
-        }
-        const x = Number(raw || 0)
-        out.push(isFinite(x) && x > 0 ? Math.round(x) : 0)
-      }
-      return out
-    }
 
     const body = e.body || {}
     const workDays = Math.min(7, Math.max(1, Number(body.work_days || 5)))
@@ -115,9 +89,11 @@ routerAdd(
     }
     const E = staff.length
 
-    // ---------- demanda: piso medido dos turnos reais (6 de 7 dias) ----------
-    const measured = []
-    for (let s = 0; s < S; s++) measured.push(new Array(T).fill(0))
+    // ---------- DEMANDA ----------
+    // Um dia de cobertura medida dos turnos reais, multiplicado por 6/7 de presenca.
+    // O perfil vale para os 7 dias (a loja abre todos os dias com o mesmo time).
+    const measuredDay = []
+    for (let s = 0; s < S; s++) measuredDay.push(new Array(T).fill(0))
     for (let i = 0; i < E; i++) {
       const emp = staff[i]
       const b0 =
@@ -131,40 +107,19 @@ routerAdd(
         brk_end: b0 != null ? b0 + emp.brk : null,
       }
       for (let t = 0; t < T; t++) {
-        if (coversSlot(cell, slots[t], slotMin)) measured[emp.sec][t]++
+        if (coversSlot(cell, slots[t], slotMin)) measuredDay[emp.sec][t]++
       }
     }
     const presence = 6 / 7
     const secDemand = []
-    const demandSource = []
     for (let s = 0; s < S; s++) {
-      // tenta a demanda customizada do setor
-      const raw = sectors[s].get('demand')
-      let prof = null
-      try {
-        let w = raw
-        if (typeof w === 'string') w = JSON.parse(w)
-        if (w != null) {
-          const first = w['0'] !== undefined ? w['0'] : w[0] !== undefined ? w[0] : null
-          let cand = null
-          if (first !== undefined && first !== null && typeof first === 'object')
-            cand = toNums(first, T)
-          else if (Object.keys(w).length >= T) cand = toNums(w, T)
-          if (cand && cand.reduce((a, b) => a + b, 0) > 0) prof = cand
-        }
-      } catch (_) {
-        prof = null
-      }
-      if (!prof) {
-        prof = measured[s].map((v) => Math.max(0, Math.round(v * presence)))
-        demandSource.push('medida dos turnos')
-      } else {
-        demandSource.push('configurada')
-      }
-      secDemand.push(prof)
+      const p = measuredDay[s].map((v) => Math.max(0, Math.round(v * presence)))
+      secDemand.push(p)
     }
-    const demandSum = secDemand.reduce((a, row) => a + row.reduce((x, y) => x + y, 0), 0)
-    if (demandSum === 0) {
+    // total por dia (o perfil de UM dia e' usado nos 7 dias)
+    let needPerDay = 0
+    for (let s = 0; s < S; s++) for (let t = 0; t < T; t++) needPerDay += secDemand[s][t]
+    if (needPerDay === 0) {
       return e.json(400, { error: 'Sem demanda e sem turnos cadastrados para medir a operação.' })
     }
 
@@ -367,12 +322,12 @@ routerAdd(
         for (let t = 0; t < T; t++) {
           const need = secDemand[s][t]
           let have = 0
+          for (let i = 0; i < E; i++) {
+            if (staff[i].sec !== s) continue
+            const a = assigned[i][d]
+            if (a && coversSlot(a.cell, slots[t], slotMin)) have++
+          }
           if (need > 0) {
-            for (let i = 0; i < E; i++) {
-              if (staff[i].sec !== s) continue
-              const a = assigned[i][d]
-              if (a && coversSlot(a.cell, slots[t], slotMin)) have++
-            }
             totalNeed += need
             totalCovered += Math.min(have, need)
             if (have < need) {
@@ -476,10 +431,11 @@ routerAdd(
     critical.sort((a, b) => b.missing_hours - a.missing_hours)
 
     const elapsed = Date.now() - t0
+    // horas de demanda/semana: um dia x 7
+    const demandWeekH = Math.round((needPerDay * slotMin * 7) / 60)
     return e.json(200, {
       ok: true,
       engine: 'construtivo-deterministico',
-      demand_source: demandSource,
       elapsed_ms: elapsed,
       work_days: workDays,
       hours: Math.round(maxWeekMin / 60),
@@ -487,7 +443,8 @@ routerAdd(
       coverage_pct: covPct,
       uncovered_h: uncoveredH,
       total_work_h: Math.round(totalWork / 60),
-      total_demand_h: Math.round((totalNeed * slotMin) / 60),
+      total_demand_h: demandWeekH,
+      demand_per_day_h: Math.round((needPerDay * slotMin) / 60),
       deficits: blocks,
       critical_sectors: critical,
       shortfall: shortfall,
